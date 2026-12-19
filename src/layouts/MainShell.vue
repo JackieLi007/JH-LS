@@ -35,7 +35,7 @@ const menuItems: MenuItem[] = [
     to: '/version-management',
     index: '03',
     title: '版本管理',
-    note: '查看和回退图谱导入版本',
+    note: '查看、回退和另存图谱版本',
     roles: ['editor'],
   },
   {

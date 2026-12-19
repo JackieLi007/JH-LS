@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import os
+from collections import OrderedDict
 from pathlib import Path
 from threading import Lock
-from typing import Iterable
+from typing import Callable, Hashable, Iterable
 
 import numpy as np
 import torch
@@ -37,7 +38,6 @@ IGNORED_TEXT_ATTRIBUTE_KEYS = {"id"}
 _ENCODER_CACHE_LOCK = Lock()
 _BERT_ENCODER_CACHE: dict[tuple[str, str, int], "BertTextEncoder"] = {}
 _SENTENCE_ENCODER_CACHE: dict[tuple[str, str], "SentenceBertEncoder"] = {}
-_BERT_TEXT_EMBEDDING_CACHE: dict[tuple[str, int, str], np.ndarray] = {}
 
 
 def resolve_default_sentence_model_name() -> str:
@@ -60,15 +60,36 @@ def _embedding_cache_limit() -> int:
         return 20000
 
 
-def _remember_embedding(cache_key: tuple[str, int, str], embedding: np.ndarray) -> None:
-    limit = _embedding_cache_limit()
-    if limit <= 0:
-        return
-    if len(_BERT_TEXT_EMBEDDING_CACHE) >= limit and cache_key not in _BERT_TEXT_EMBEDDING_CACHE:
-        # Dicts preserve insertion order; trimming one item keeps the cache bounded.
-        oldest_key = next(iter(_BERT_TEXT_EMBEDDING_CACHE))
-        _BERT_TEXT_EMBEDDING_CACHE.pop(oldest_key, None)
-    _BERT_TEXT_EMBEDDING_CACHE[cache_key] = embedding
+class _EmbeddingCache:
+    """Bounded per-encoder cache. Text includes attributes and neighborhood context."""
+
+    def __init__(self):
+        self.values: OrderedDict[Hashable, np.ndarray] = OrderedDict()
+        self.lock = Lock()
+
+    def encode(self, texts: list, compute: Callable[[list], np.ndarray]) -> np.ndarray:
+        limit = _embedding_cache_limit()
+        unique = dict.fromkeys(texts)
+        found = {}
+        if limit:
+            with self.lock:
+                for text in unique:
+                    if text in self.values:
+                        found[text] = self.values[text]
+                        self.values.move_to_end(text)
+        missing = [text for text in unique if text not in found]
+        if missing:
+            vectors = compute(missing)
+            for text, vector in zip(missing, vectors, strict=True):
+                # Do not retain an entire inference batch via one cached row.
+                found[text] = vector.copy()
+            if limit:
+                with self.lock:
+                    for text in missing:
+                        self.values[text] = found[text]
+                    while len(self.values) > limit:
+                        self.values.popitem(last=False)
+        return np.stack([found[text] for text in texts])
 
 
 def _model_cache_dir(model_name: str) -> Path:
@@ -183,6 +204,7 @@ class BertTextEncoder:
         self.model_name = model_name
         self.device = _resolve_device(device)
         self.max_length = max_length
+        self.cache = _EmbeddingCache()
         model_source = resolve_local_model_path(model_name) or model_name
         local_only = KG_HF_OFFLINE or model_source != model_name
         try:
@@ -200,38 +222,42 @@ class BertTextEncoder:
         if not texts:
             return np.zeros((0, hidden_size), dtype=np.float32)
 
-        embeddings: list[np.ndarray | None] = [None] * len(texts)
-        pending_texts: list[str] = []
-        pending_positions: list[int] = []
-        cache_enabled = _embedding_cache_limit() > 0
-        for index, text in enumerate(texts):
-            cache_key = (self.model_name, self.max_length, text)
-            cached = _BERT_TEXT_EMBEDDING_CACHE.get(cache_key) if cache_enabled else None
-            if cached is None:
-                pending_texts.append(text)
-                pending_positions.append(index)
-            else:
-                embeddings[index] = cached
-
-        for offset in range(0, len(pending_texts), batch_size):
-            batch_texts = pending_texts[offset : offset + batch_size]
-            batch_positions = pending_positions[offset : offset + batch_size]
-            encoded = self.tokenizer(
-                batch_texts,
-                padding=True,
-                truncation=True,
-                max_length=self.max_length,
-                return_tensors="pt",
+        # Preserve original batch shapes: padding changes can perturb floating
+        # point scores enough to reorder ties in the nearest-neighbor search.
+        groups: dict[tuple[int, int], list[int]] = {}
+        inputs = []
+        for start in range(0, len(texts), batch_size):
+            tokens = self.tokenizer(
+                texts[start:start + batch_size], padding=True, truncation=True,
+                max_length=self.max_length, return_tensors="pt",
             )
-            encoded = {key: value.to(self.device) for key, value in encoded.items()}
-            outputs = self.model(**encoded)
-            pooled = _mean_pool(outputs.last_hidden_state, encoded["attention_mask"])
-            batch_embeddings = normalize_embeddings(pooled.detach().cpu().numpy().astype(np.float32))
-            for position, embedding in zip(batch_positions, batch_embeddings):
-                embeddings[position] = embedding
-                _remember_embedding((self.model_name, self.max_length, texts[position]), embedding)
+            size, width = tokens["input_ids"].shape
+            groups.setdefault((size, width), []).extend(range(start, start + size))
+            inputs.extend({field: values[i] for field, values in tokens.items()} for i in range(size))
 
-        return np.vstack([embedding for embedding in embeddings if embedding is not None]).astype(np.float32)
+        result = np.empty((len(texts), hidden_size), dtype=np.float32)
+        for (size, _), indices in groups.items():
+            # Truncated texts with identical model inputs share one forward pass.
+            keys = [(size, *(tensor.numpy().tobytes() for tensor in inputs[i].values())) for i in indices]
+            representatives = dict(zip(keys, indices))
+
+            def compute(pending):
+                output = []
+                for offset in range(0, len(pending), size):
+                    rows = [inputs[representatives[key]] for key in pending[offset:offset + size]]
+                    count = len(rows)
+                    rows.extend([rows[-1]] * (size - count))
+                    batch = {
+                        field: torch.stack([row[field] for row in rows]).to(self.device)
+                        for field in rows[0]
+                    }
+                    encoded = self.model(**batch)
+                    pooled = _mean_pool(encoded.last_hidden_state, batch["attention_mask"])
+                    output.append(normalize_embeddings(pooled[:count].cpu().numpy().astype(np.float32)))
+                return np.concatenate(output)
+
+            result[indices] = self.cache.encode(keys, compute)
+        return result
 
 
 def get_bert_text_encoder(
@@ -255,6 +281,7 @@ class SentenceBertEncoder:
         device: str | None = None,
     ) -> None:
         self.model_name = model_name or resolve_default_sentence_model_name()
+        self.cache = _EmbeddingCache()
         model_name = self.model_name
         self.device = _resolve_device(device)
         model_source = resolve_local_model_path(self.model_name) or self.model_name
@@ -270,14 +297,18 @@ class SentenceBertEncoder:
         if not texts:
             embedding_dim = int(self.model.get_sentence_embedding_dimension())
             return np.zeros((0, embedding_dim), dtype=np.float32)
-        embeddings = self.model.encode(
-            texts,
-            batch_size=batch_size,
-            convert_to_numpy=True,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-        )
-        return np.asarray(embeddings, dtype=np.float32)
+        def encode_missing(pending: list[str]) -> np.ndarray:
+            embeddings = self.model.encode(
+                pending,
+                batch_size=batch_size,
+                convert_to_numpy=True,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+            return np.asarray(embeddings, dtype=np.float32)
+
+        return self.cache.encode(texts, encode_missing)
+
 
 
 def get_sentence_bert_encoder(

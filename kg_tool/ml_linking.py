@@ -8,11 +8,13 @@ from typing import Any
 import numpy as np
 
 from kg_tool.graphsage import GraphSAGEConfig, train_graphsage_embeddings
+from kg_tool.progress import report_stage
 from kg_tool.ml_text import build_node_texts, get_bert_text_encoder
 from kg_tool.models import Edge, Graph, Node
 
 
 SIMILAR_RELATION = "相似"
+MIN_SAME_TYPE_NAME_SCORE = 0.9
 MERGE_RELATION = SIMILAR_RELATION
 RELATION_TYPE_ALIASES = {
     # 兼容历史输出和旧 Neo4j 关系；新的关系名称统一写为“相似”。
@@ -176,14 +178,21 @@ def jaccard(left: set[str], right: set[str]) -> float:
 
 
 def text_similarity(left_text: str, right_text: str) -> float:
+    if left_text and left_text == right_text:
+        return float(bool(left_text.strip()))
     left = normalize_text(left_text)
     right = normalize_text(right_text)
     if not left or not right:
         return 0.0
-    return max(SequenceMatcher(None, left, right).ratio(), jaccard(tokenize(left), tokenize(right)))
+    overlap = jaccard(tokenize(left), tokenize(right))
+    if overlap >= 2 * min(len(left), len(right)) / (len(left) + len(right)):
+        return overlap
+    return max(SequenceMatcher(None, left, right).ratio(), overlap)
 
 
 def name_similarity(left: Node, right: Node) -> float:
+    if not left.aliases and not right.aliases:
+        return text_similarity(left.name, right.name)
     scores: list[float] = []
     for left_name in left.all_names():
         for right_name in right.all_names():
@@ -706,42 +715,68 @@ def _merge_node_data(canonical: Node, other: Node) -> Node:
     return canonical
 
 
-def _top_semantic_candidate_ids(group_ids: list[str], left_id: str, bert_embeddings: np.ndarray, cache: GraphFeatureCache, top_k: int) -> list[str]:
-    if not group_ids:
+@dataclass
+class _Candidates:
+    group: set[str]
+    recall: list[str]
+    relation: list[str]
+
+
+def _rank_neighbors(scores: np.ndarray, ids: list[str], self_index: int, top_k: int) -> list[str]:
+    if top_k <= 0:
         return []
-    left_idx = cache.index_map[left_id]
-    candidate_ids = [node_id for node_id in group_ids if node_id != left_id]
-    if not candidate_ids:
-        return []
-    candidate_indices = np.asarray([cache.index_map[node_id] for node_id in candidate_ids], dtype=np.int32)
-    scores = bert_embeddings[candidate_indices] @ bert_embeddings[left_idx]
-    if len(candidate_ids) <= top_k:
+    if len(scores) <= top_k:
         order = np.argsort(scores)[::-1]
     else:
         partial = np.argpartition(scores, -top_k)[-top_k:]
         order = partial[np.argsort(scores[partial])[::-1]]
-    return [candidate_ids[int(idx)] for idx in order]
+    return [ids[i if i < self_index else i + 1] for i in order]
 
 
-def _cheap_name_hint(left_name: str, right_name: str) -> bool:
-    if not left_name or not right_name:
-        return False
-    if left_name == right_name:
-        return True
-    if left_name in right_name or right_name in left_name:
-        return True
-    return left_name[:4] == right_name[:4] and len(left_name) >= 4 and len(right_name) >= 4
+def _semantic_candidates(graph: Graph, embeddings: np.ndarray, cache: GraphFeatureCache,
+                         config: MLLinkConfig, focus_node_ids: set[str] | None) -> dict[str, _Candidates]:
+    # Both passes use the same text features and type constraints. Only the
+    # structural scores change after the first set of links has been added.
+    groups: dict[tuple[str, str | None, str | None], list[str]] = {}
+    for node_id in _linkable_node_ids(cache):
+        if focus_node_ids is not None and node_id not in focus_node_ids:
+            continue
+        node = graph.nodes[node_id]
+        key = (node.type, _cross_level_equipment_type(node), _cross_level_fault_mode_type(node))
+        groups.setdefault(key, []).append(node_id)
+
+    candidates = {}
+    for queries in groups.values():
+        ids = _candidate_group_ids_for_node(cache, graph.nodes[queries[0]])
+        if len(ids) < 2:
+            continue
+        positions = {node_id: i for i, node_id in enumerate(ids)}
+        members = set(ids)
+        indices = np.asarray([cache.index_map[node_id] for node_id in ids], dtype=np.intp)
+        # Keep one matrix per group, excluding the current query. Advancing the
+        # omitted row only changes the rows between queries. This preserves the
+        # original matrix-vector reduction order for ties without copying the
+        # whole group on every comparison or building an N x N score matrix.
+        matrix = embeddings[indices[1:]]
+        omitted = 0
+        for node_id in sorted(queries, key=positions.__getitem__):
+            pos = positions[node_id]
+            matrix[omitted:pos] = embeddings[indices[omitted:pos]]
+            omitted = pos
+            scores = matrix @ embeddings[indices[pos]]
+            candidates[node_id] = _Candidates(
+                members,
+                _rank_neighbors(scores, ids, pos, config.recall_semantic_top_k),
+                _rank_neighbors(scores, ids, pos, config.relation_candidate_top_k),
+            )
+    return candidates
 
 
-def _recall_candidates(graph: Graph, node: Node, bert_embeddings: np.ndarray, cache: GraphFeatureCache, config: MLLinkConfig) -> list[Node]:
-    if _should_skip_link_node(cache, node.id):
-        return []
-    group_ids = _candidate_group_ids_for_node(cache, node)
-    if len(group_ids) <= 1:
-        return []
-    candidate_ids: set[str] = set(_top_semantic_candidate_ids(group_ids, node.id, bert_embeddings, cache, config.recall_semantic_top_k))
+def _recall_candidates(graph: Graph, node: Node, bert_embeddings: np.ndarray, cache: GraphFeatureCache,
+                       config: MLLinkConfig, candidates: _Candidates) -> list[Node]:
+    candidate_ids = set(candidates.recall)
     left_name = cache.normalized_names[node.id]
-    group_id_lookup = set(group_ids)
+    group_id_lookup = candidates.group
     for indexed_ids in (
         cache.same_name_groups.get(left_name, []),
         cache.name_prefix_groups.get(_name_prefix_key(left_name), []),
@@ -825,13 +860,13 @@ def _classify_merge(left: Node, right: Node, scores: dict[str, float], final_sco
         if _equipment_distinguishing_conflict(cache, left.id, right.id):
             return None
         function_score = text_similarity(cache.function_texts[left.id], cache.function_texts[right.id])
-        if name_score >= 0.9 and semantic >= 0.965 and attribute >= 0.65 and structure >= 0.35 and graph_score >= 0.82 and (_same_system_hint(left, right) or function_score >= 0.92 or name_score >= 0.95) and final_score >= config.merge_threshold:
+        if name_score >= MIN_SAME_TYPE_NAME_SCORE and semantic >= 0.965 and attribute >= 0.65 and structure >= 0.35 and graph_score >= 0.82 and (_same_system_hint(left, right) or function_score >= 0.92 or name_score >= 0.95) and final_score >= config.merge_threshold:
             return "equipment"
         return None
 
     if _is_fault_mode_node(cache, left.id):
         phenomenon_score = text_similarity(cache.phenomenon_texts[left.id], cache.phenomenon_texts[right.id])
-        if name_score >= 0.9 and semantic >= 0.965 and attribute >= 0.65 and structure >= 0.4 and graph_score >= 0.82 and phenomenon_score >= 0.9 and (_same_owner_hint(left, right) or name_score >= 0.95) and final_score >= config.merge_threshold:
+        if name_score >= MIN_SAME_TYPE_NAME_SCORE and semantic >= 0.965 and attribute >= 0.65 and structure >= 0.4 and graph_score >= 0.82 and phenomenon_score >= 0.9 and (_same_owner_hint(left, right) or name_score >= 0.95) and final_score >= config.merge_threshold:
             return "fault_mode"
         return None
 
@@ -878,28 +913,28 @@ def _infer_focused_edges(
     graphsage_embeddings: np.ndarray,
     cache: GraphFeatureCache,
     config: MLLinkConfig,
-    focus_node_ids: set[str] | None = None,
+    candidates: dict[str, _Candidates],
 ) -> list[Edge]:
     existing = {(edge.source, edge.target, edge.type) for edge in graph.edges}
     additions: dict[tuple[str, str, str], Edge] = {}
     checked_pairs: set[tuple[str, str]] = set()
 
     for left_id in _linkable_node_ids(cache):
-        if focus_node_ids is not None and left_id not in focus_node_ids:
+        if left_id not in candidates:
             continue
         left = graph.nodes[left_id]
-        group_ids = _candidate_group_ids_for_node(cache, left)
-        if len(group_ids) <= 1:
-            continue
-        candidate_ids = _top_semantic_candidate_ids(group_ids, left_id, bert_embeddings, cache, config.relation_candidate_top_k)
-        for right_id in candidate_ids:
-            if focus_node_ids is not None and left_id not in focus_node_ids and right_id not in focus_node_ids:
-                continue
-            pair = tuple(sorted((left_id, right_id)))
-            if pair in checked_pairs:
+        for right_id in candidates[left_id].relation:
+            pair = _pair_key(left_id, right_id)
+            if pair in checked_pairs or pair in cache.similar_pairs:
                 continue
             checked_pairs.add(pair)
             right = graph.nodes[right_id]
+            # All merge paths require this name score. Avoid expensive attribute
+            # comparisons for pairs that cannot qualify.
+            name_score = name_similarity(left, right)
+            minimum = config.cross_level_name_threshold if left.type != right.type else MIN_SAME_TYPE_NAME_SCORE
+            if name_score < minimum:
+                continue
             left_idx = cache.index_map[left_id]
             right_idx = cache.index_map[right_id]
             semantic = float(bert_embeddings[left_idx] @ bert_embeddings[right_idx])
@@ -907,7 +942,7 @@ def _infer_focused_edges(
             structure = _structural_similarity(cache, left_id, right_id)
 
             scores = {
-                "name": name_similarity(left, right),
+                "name": name_score,
                 "semantic": semantic,
                 "attribute": attribute_similarity(left, right),
                 "structure": structure,
@@ -981,9 +1016,11 @@ def connect_graph_with_ml(
     if focus_node_ids is not None:
         active_focus_node_ids = {node_id for node_id in focus_node_ids if node_id in working.nodes}
     node_order, node_texts = build_node_texts(working)
+    report_stage("linkText")
     bert_encoder = get_bert_text_encoder(model_name=config.bert_model_name, device=config.device, max_length=config.bert_max_length)
     bert_embeddings = bert_encoder.encode(node_texts, batch_size=config.bert_batch_size)
     initial_cache = _build_feature_cache(working, node_order)
+    report_stage("linkStructure")
     graphsage_embeddings, training = train_graphsage_embeddings(
         working,
         node_order=node_order,
@@ -1001,13 +1038,13 @@ def connect_graph_with_ml(
     existing_edges = {(edge.source, edge.target, _normalize_relation_type(edge.type)) for edge in working.edges}
     strong_similarity_additions: dict[tuple[str, str, str], Edge] = {}
 
+    report_stage("linkMatch")
+    candidates = _semantic_candidates(working, bert_embeddings, initial_cache, config, active_focus_node_ids)
     for node_id in _linkable_node_ids(initial_cache):
-        if active_focus_node_ids is not None and node_id not in active_focus_node_ids:
-            continue
-        if node_id not in working.nodes:
+        if node_id not in candidates:
             continue
         node = working.nodes[node_id]
-        for candidate in _recall_candidates(working, node, bert_embeddings, initial_cache, config):
+        for candidate in _recall_candidates(working, node, bert_embeddings, initial_cache, config, candidates[node_id]):
             if candidate.id not in working.nodes:
                 continue
             pair = _pair_key(node.id, candidate.id)
@@ -1076,7 +1113,7 @@ def connect_graph_with_ml(
         graphsage_embeddings,
         link_cache,
         config,
-        focus_node_ids=active_focus_node_ids,
+        candidates=candidates,
     )
     added_edges: list[Edge] = list(strong_edges)
     for edge in focused_edges:

@@ -43,6 +43,45 @@ def _import_driver() -> Any:
     return GraphDatabase
 
 
+def _encode(value):
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    # JSON alone would turn Neo4j's datetime() timestamps into strings on undo.
+    from neo4j.time import Date, DateTime, Duration, Time
+    from neo4j.spatial import Point
+
+    if isinstance(value, (Date, DateTime, Duration, Time)):
+        return {"type": type(value).__name__, "value": value.iso_format()}
+    if isinstance(value, Point):
+        return {"type": type(value).__name__, "value": list(value)}
+    if isinstance(value, (bytes, bytearray)):
+        return {"type": "bytes", "value": value.hex()}
+    if isinstance(value, list):
+        return [_encode(item) for item in value]
+    return value
+
+
+def _decode(value):
+    if isinstance(value, list):
+        return [_decode(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    from neo4j.time import Date, DateTime, Duration, Time
+    from neo4j.spatial import CartesianPoint, WGS84Point
+
+    decoders = {kind.__name__: kind.from_iso_format for kind in (Date, DateTime, Duration, Time)}
+    decoders.update(bytes=bytes.fromhex, CartesianPoint=CartesianPoint, WGS84Point=WGS84Point)
+    return decoders[value["type"]](value["value"])
+
+
+def snapshot_properties(props):
+    return {key: _encode(value) for key, value in props.items()}
+
+
+def restore_properties(props):
+    return {key: _decode(value) for key, value in props.items()}
+
+
 def _display_name(properties: dict[str, Any], labels: list[str], element_id: str) -> str:
     for key in DEFAULT_NAME_KEYS:
         value = properties.get(key)
@@ -139,7 +178,7 @@ def load_graph_from_neo4j(config: Neo4jConfig) -> Graph:
                 labels = list(record["labels"] or [])
                 properties = dict(record["props"] or {})
                 primary_type, type_source = _node_type(properties, labels)
-                attributes = dict(properties)
+                attributes = snapshot_properties(properties)
                 attributes["_labels"] = labels
                 attributes["_type_source"] = type_source
                 nodes[element_id] = Node(
@@ -156,7 +195,7 @@ def load_graph_from_neo4j(config: Neo4jConfig) -> Graph:
             for record in edge_records:
                 properties = dict(record["props"] or {})
                 rel_type, type_source = _relationship_type(str(record["rel_type"]), properties)
-                attributes = dict(properties)
+                attributes = snapshot_properties(properties)
                 attributes["_neo4j_type"] = str(record["rel_type"])
                 attributes["_type_source"] = type_source
                 edges.append(

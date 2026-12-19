@@ -7,8 +7,8 @@ from typing import Any, Mapping
 
 from kg_tool.search_text import build_search_text
 
-from kg_tool.neo4j_graph import Neo4jConfig, _import_driver, load_graph_from_neo4j
-from kg_tool.neo4j_writeback import _quote_relation_type, write_link_results_to_neo4j
+from kg_tool.neo4j_graph import Neo4jConfig, _import_driver, load_graph_from_neo4j, snapshot_properties
+from kg_tool.neo4j_writeback import WRITE_BATCH_SIZE, write_link_results_to_neo4j, write_relationship_rows
 
 
 ENTITY_COLLECTION_KEY = "entities"
@@ -250,34 +250,8 @@ def _node_snapshot(record: Any) -> dict[str, Any]:
     return {
         "element_id": str(record["element_id"]),
         "labels": list(record["labels"] or []),
-        "properties": dict(record["props"] or {}),
+        "properties": snapshot_properties(record["props"] or {}),
     }
-
-
-def _find_existing_node(session: Any, input_id: str) -> dict[str, Any] | None:
-    record = session.run(
-        "MATCH (n) "
-        "WHERE n.id = $input_id "
-        "RETURN elementId(n) AS element_id, labels(n) AS labels, properties(n) AS props "
-        "LIMIT 1",
-        input_id=input_id,
-    ).single()
-    if record is None:
-        return None
-    return _node_snapshot(record)
-
-
-def _node_snapshot_by_element_id(session: Any, element_id: str) -> dict[str, Any]:
-    record = session.run(
-        "MATCH (n) "
-        "WHERE elementId(n) = $element_id "
-        "RETURN elementId(n) AS element_id, labels(n) AS labels, properties(n) AS props "
-        "LIMIT 1",
-        element_id=element_id,
-    ).single()
-    if record is None:
-        raise RuntimeError(f"node not found after write: {element_id}")
-    return _node_snapshot(record)
 
 
 def _remove_legacy_generic_label(session: Any) -> int:
@@ -291,163 +265,101 @@ def _remove_legacy_generic_label(session: Any) -> int:
     return int(record["count"] if record else 0)
 
 
-def _upsert_entity(session: Any, entity: ParsedEntity) -> tuple[str, bool, dict[str, Any] | None, dict[str, Any]]:
-    node_type = entity.node_type or DEFAULT_NODE_TYPE
-    type_label = _quote_identifier(node_type)
-    before = _find_existing_node(session, entity.input_id)
-    element_id = before["element_id"] if before else None
-    created = before is None
-    if created:
-        result = session.run(
-            f"CREATE (n:{type_label}) "
-            "SET n = $properties "
-            "RETURN elementId(n) AS element_id",
-            properties=entity.properties,
+def _write_entities(tx: Any, entities: list[ParsedEntity]) -> list[dict[str, Any]]:
+    # A single lookup avoids an all-node scan per input ID on graphs where
+    # each ontology type has its own label and there is no global ID index.
+    previous = {}
+    if entities:
+        for record in tx.run(
+            "MATCH (n) WHERE n.id IN $ids "
+            "RETURN n.id AS input_id, elementId(n) AS element_id, labels(n) AS labels, properties(n) AS props",
+            ids=[entity.input_id for entity in entities],
+        ):
+            previous.setdefault(record["input_id"], _node_snapshot(record))
+
+    groups: dict[tuple[str, bool], list[dict[str, Any]]] = {}
+    for entity in entities:
+        before = previous.get(entity.input_id)
+        groups.setdefault((entity.node_type or DEFAULT_NODE_TYPE, before is None), []).append({
+            "input_id": entity.input_id,
+            "element_id": before["element_id"] if before else None,
+            "properties": entity.properties,
+        })
+
+    changes = {}
+    for (node_type, create), rows in groups.items():
+        label = _quote_identifier(node_type)
+        if create:
+            clause = f"CREATE (n:{label}) "
+        else:
+            clause = "MATCH (n) WHERE elementId(n) = row.element_id "
+            if node_type != LEGACY_GENERIC_NODE_LABEL:
+                clause += f"REMOVE n:{_quote_identifier(LEGACY_GENERIC_NODE_LABEL)} "
+            clause += f"SET n:{label} "
+        query = (
+            f"UNWIND $rows AS row {clause}SET n = row.properties "
+            "RETURN row.input_id AS input_id, elementId(n) AS element_id, labels(n) AS labels, properties(n) AS props"
         )
-        created_element_id = str(result.single()["element_id"])
-        return created_element_id, True, None, _node_snapshot_by_element_id(session, created_element_id)
-
-    remove_legacy_label = ""
-    if node_type != LEGACY_GENERIC_NODE_LABEL:
-        remove_legacy_label = f"REMOVE n:{_quote_identifier(LEGACY_GENERIC_NODE_LABEL)} "
-    query = (
-        f"MATCH (n) WHERE elementId(n) = $element_id "
-        f"{remove_legacy_label}"
-        f"SET n:{type_label}, n = $properties"
-    )
-    session.run(
-        query,
-        element_id=element_id,
-        properties=entity.properties,
-    ).consume()
-    return element_id, False, before, _node_snapshot_by_element_id(session, element_id)
+        for offset in range(0, len(rows), WRITE_BATCH_SIZE):
+            for record in tx.run(query, rows=rows[offset:offset + WRITE_BATCH_SIZE]):
+                key = record["input_id"]
+                after = _node_snapshot(record)
+                changes[key] = {
+                    "entity_id": key, "element_id": after["element_id"], "created": create,
+                    "before": previous.get(key), "after": after,
+                }
+    # Preserve the input order for the version log and subsequent rollback.
+    return [changes[entity.input_id] for entity in entities]
 
 
-def _relationship_snapshot(
-    session: Any,
-    source_element_id: str,
-    target_element_id: str,
-    relation_name: str,
-) -> dict[str, Any] | None:
-    relation_type = _quote_relation_type(relation_name)
-    record = session.run(
-        "MATCH (s) WHERE elementId(s) = $source_element_id "
-        "MATCH (o) WHERE elementId(o) = $target_element_id "
-        f"OPTIONAL MATCH (s)-[r:{relation_type}]->(o) "
-        "RETURN elementId(r) AS element_id, properties(r) AS props "
-        "LIMIT 1",
-        source_element_id=source_element_id,
-        target_element_id=target_element_id,
-    ).single()
-    if record is None or record["element_id"] is None:
-        return None
-    return {
-        "element_id": str(record["element_id"]),
-        "properties": dict(record["props"] or {}),
-    }
+def _write_relationships(
+    tx: Any, parsed: ParsedTriplePayload, element_ids: dict[str, str]
+) -> list[dict[str, Any]]:
+    relation_by_id = {relation.input_id: relation for relation in parsed.relations}
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for idx, triple in enumerate(parsed.triples):
+        relation = relation_by_id[triple.predicate_id]
+        groups.setdefault(relation.name or DEFAULT_RELATION_TYPE, []).append({
+            "idx": idx,
+            "source": element_ids[triple.subject_id],
+            "target": element_ids[triple.object_id],
+            "properties": _safe_properties({**relation.properties, **triple.properties}),
+        })
 
-
-def _upsert_relationship(
-    session: Any,
-    source_element_id: str,
-    target_element_id: str,
-    relation: ParsedRelation,
-    triple: ParsedTriple,
-) -> tuple[bool, dict[str, Any] | None, dict[str, Any]]:
-    relation_name = relation.name or DEFAULT_RELATION_TYPE
-    relation_type = _quote_relation_type(relation_name)
-    before = _relationship_snapshot(session, source_element_id, target_element_id, relation_name)
-    properties = {**relation.properties, **triple.properties}
-    properties = _safe_properties(properties)
-    query = (
-        "MATCH (s) WHERE elementId(s) = $source_element_id "
-        "MATCH (o) WHERE elementId(o) = $target_element_id "
-        f"MERGE (s)-[r:{relation_type}]->(o) "
-        "SET r = $properties "
-    )
-    result = session.run(
-        query,
-        source_element_id=source_element_id,
-        target_element_id=target_element_id,
-        properties=properties,
-    )
-    summary = result.consume()
-    after = _relationship_snapshot(session, source_element_id, target_element_id, relation_name)
-    if after is None:
-        raise RuntimeError(f"relationship not found after write: {triple.input_id}")
-    return bool(summary.counters.relationships_created), before, after
+    changes = {}
+    for name, rows in groups.items():
+        for row, change in zip(rows, write_relationship_rows(tx, name, rows), strict=True):
+            idx = row["idx"]
+            triple = parsed.triples[idx]
+            changes[idx] = {
+                **change, "triple_id": triple.input_id, "source_entity_id": triple.subject_id,
+                "target_entity_id": triple.object_id, "relation_id": triple.predicate_id,
+                "element_id": change["after"]["element_id"],
+            }
+    return [changes[idx] for idx in range(len(parsed.triples))]
 
 
 def upsert_triples_to_neo4j(config: Neo4jConfig, payload: str | Path | Mapping[str, Any]) -> dict[str, Any]:
     parsed = parse_triple_payload(payload)
     graph_db = _import_driver()
-    driver = graph_db.driver(config.uri, auth=(config.user, config.password))
-    entity_element_ids: dict[str, str] = {}
-    created_nodes = 0
-    matched_nodes = 0
-    created_relationships = 0
-    matched_relationships = 0
-    cleaned_legacy_entity_labels = 0
-    entity_changes: list[dict[str, Any]] = []
-    relationship_changes: list[dict[str, Any]] = []
-    try:
-        with driver.session(database=config.database) as session:
-            cleaned_legacy_entity_labels = _remove_legacy_generic_label(session)
-            for entity in parsed.entities:
-                element_id, created, before, after = _upsert_entity(session, entity)
-                entity_element_ids[entity.input_id] = element_id
-                entity_changes.append(
-                    {
-                        "entity_id": entity.input_id,
-                        "element_id": element_id,
-                        "created": created,
-                        "before": before,
-                        "after": after,
-                    }
-                )
-                if created:
-                    created_nodes += 1
-                else:
-                    matched_nodes += 1
+    with graph_db.driver(config.uri, auth=(config.user, config.password)) as driver:
+        with driver.session(database=config.database) as session, session.begin_transaction() as tx:
+            cleaned_legacy_entity_labels = _remove_legacy_generic_label(tx)
+            entity_changes = _write_entities(tx, parsed.entities)
+            entity_element_ids = {item["entity_id"]: item["element_id"] for item in entity_changes}
+            relationship_changes = _write_relationships(tx, parsed, entity_element_ids)
+            tx.commit()
 
-            relation_by_id = {relation.input_id: relation for relation in parsed.relations}
-            for triple in parsed.triples:
-                relation = relation_by_id[triple.predicate_id]
-                created, before, after = _upsert_relationship(
-                    session,
-                    source_element_id=entity_element_ids[triple.subject_id],
-                    target_element_id=entity_element_ids[triple.object_id],
-                    relation=relation,
-                    triple=triple,
-                )
-                relationship_changes.append(
-                    {
-                        "triple_id": triple.input_id,
-                        "source_entity_id": triple.subject_id,
-                        "target_entity_id": triple.object_id,
-                        "relation_id": relation.input_id,
-                        "relation_name": relation.name or DEFAULT_RELATION_TYPE,
-                        "element_id": after["element_id"],
-                        "created": created,
-                        "before": before,
-                        "after": after,
-                    }
-                )
-                if created:
-                    created_relationships += 1
-                else:
-                    matched_relationships += 1
-    finally:
-        driver.close()
-
+    created_nodes = sum(item["created"] for item in entity_changes)
+    created_relationships = sum(item["created"] for item in relationship_changes)
     return {
         "input_entities": len(parsed.entities),
         "input_relations": len(parsed.relations),
         "input_triples": len(parsed.triples),
         "created_nodes": created_nodes,
-        "matched_nodes": matched_nodes,
+        "matched_nodes": len(entity_changes) - created_nodes,
         "created_relationships": created_relationships,
-        "matched_relationships": matched_relationships,
+        "matched_relationships": len(relationship_changes) - created_relationships,
         "cleaned_legacy_entity_labels": cleaned_legacy_entity_labels,
         "entity_element_ids": entity_element_ids,
         "touched_node_ids": list(dict.fromkeys(entity_element_ids.values())),
@@ -455,6 +367,7 @@ def upsert_triples_to_neo4j(config: Neo4jConfig, payload: str | Path | Mapping[s
         "relationship_changes": relationship_changes,
         "warnings": parsed.warnings,
     }
+
 
 
 def _link_summary(graph: Graph, result: Any, writeback: dict[str, Any] | None) -> dict[str, Any]:

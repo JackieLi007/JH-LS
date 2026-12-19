@@ -357,6 +357,7 @@ def _normalize_image_summary(file_name: str, raw: dict | None) -> dict:
             'requirement': requirement,
         })
 
+    structured_requirements = bool(requirements)
     ocr_text = str(raw.get('ocrText') or raw.get('text') or '').strip()
     if not requirements and ocr_text:
         lines = [line.strip() for line in re.split(r'[\r\n]+', ocr_text) if line.strip()]
@@ -366,7 +367,28 @@ def _normalize_image_summary(file_name: str, raw: dict | None) -> dict:
         'imageName': str(raw.get('imageName') or raw.get('drawingName') or raw.get('title') or Path(file_name).stem).strip(),
         'partName': str(raw.get('partName') or raw.get('name') or '').strip(),
         'technicalRequirements': requirements,
+        'hasStructuredRequirements': structured_requirements,
         'ocrText': ocr_text,
+    }
+
+
+def _image_graph_payload(summary: dict) -> dict:
+    # File names and unclassified OCR lines are only for preview and export.
+    part = summary['partName']
+    requirements = list(dict.fromkeys(
+        item['requirement'] for item in summary['technicalRequirements']
+    )) if part and summary['hasStructuredRequirements'] else []
+    entities = [{'name': part, 'type': '零部组件'}] if part else []
+    entities.extend({'name': text, 'type': '技术要求'} for text in requirements)
+    rows = [
+        {'subject': part, 'subjectType': '零部组件', 'predicate': '具有技术要求',
+         'object': text, 'objectType': '技术要求'}
+        for text in requirements
+    ]
+    relations = [{'name': '具有技术要求', 'count': len(rows)}] if rows else []
+    return {
+        'entities': entities, 'relations': relations, 'tripleRows': rows,
+        'counts': {'entities': len(entities), 'relations': len(relations), 'triples': len(rows)},
     }
 
 
@@ -408,14 +430,7 @@ def get_image_extraction_result(file_name: str, content: bytes) -> dict:
         'llmEnabled': llm_enabled,
         'llmMessage': llm_message,
         **meta,
-        'entities': [],
-        'relations': [],
-        'tripleRows': [],
-        'counts': {
-            'entities': 0,
-            'relations': 0,
-            'triples': 0,
-        },
+        **_image_graph_payload(summary),
         'appliedMappings': [],
     }
     result['imageExcelPath'] = _export_image_excel(table_rows, summary, file_name)

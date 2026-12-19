@@ -4,7 +4,7 @@
   grid-template-columns: clamp(250px, 15vw, 300px) minmax(0, 1fr);
 }
 
-.shell--embedded {
+.shell.shell--embedded {
   grid-template-columns: minmax(0, 1fr);
   min-height: 100vh;
 }

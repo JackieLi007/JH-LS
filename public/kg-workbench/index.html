@@ -4,10 +4,21 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>&#26234;&#33021;&#25490;&#25925;&#30693;&#35782;&#22270;&#35889;&#31995;&#32479;</title>
-    <link rel="stylesheet" href="./src/styles/main.css?v=20260601-large-table-fix">
+    <link rel="stylesheet" href="./src/styles/main.css?v=20261219-compare">
   </head>
   <body>
+    <section id="file-open-help" hidden style="max-width:680px;margin:80px auto;padding:32px;font-family:'Microsoft YaHei',sans-serif;line-height:1.8;color:#13253f;background:#f3f7ff;border:1px solid #dbe6f3;border-radius:12px">
+      <h1>请通过本地服务访问系统</h1>
+      <p>这个页面需要前后端服务。直接双击 HTML 文件无法加载系统。</p>
+      <p>先运行项目根目录中的“启动项目.cmd”，再点击下面的入口。</p>
+      <a href="http://127.0.0.1:5173/knowledge-extraction">打开图谱构建与表格抽取</a>
+    </section>
+    <script>
+      if (window.location.protocol === 'file:') {
+        document.getElementById('file-open-help').hidden = false;
+      }
+    </script>
     <div id="app"></div>
-    <script type="module" src="./src/main.js?v=20260608-auth"></script>
+    <script type="module" src="./src/main.js?v=20261219-compare"></script>
   </body>
 </html>

@@ -1,8 +1,13 @@
-import { createApp } from './app.js?v=20260601-large-table-fix';
+import { createApp } from './app.js?v=20261219-compare';
 
 const params = new URLSearchParams(window.location.search);
 
 async function bootstrap() {
+  const page = params.get('page');
+  if (!page || page === 'ontology') {
+    window.top.location.replace('/ontology-builder');
+    return;
+  }
   try {
     const response = await fetch('/api/auth/me', {
       cache: 'no-store',
@@ -20,7 +25,7 @@ async function bootstrap() {
   }
 
   createApp(document.getElementById('app'), {
-    currentPage: params.get('page') || 'ontology',
+    currentPage: page,
     embedded: params.get('embed') === '1',
   });
 }

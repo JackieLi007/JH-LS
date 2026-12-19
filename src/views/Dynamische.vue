@@ -1,8 +1,17 @@
 <script setup lang="ts">
 import type { VNodeChild } from 'vue'
-import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
+import type { OntologyDefinition } from '@/api/ontologies'
+import GraphZoomControls from '@/components/GraphZoomControls.vue'
+import GraphCanvas, { type CanvasEdge, type NodePoint, type RenderNode } from '@/components/GraphCanvas.vue'
+import {
+  FAULT_ONTOLOGY_NAME, builderOntologyNodeSpecs, builderOntologyEdgeSpecs,
+  faultOntologyLink, faultOntologyNodes, graphNodeColor, straightGraphLink,
+} from '@/components/faultOntology'
+import { canPlaceGraphNode, separateGraphNodes } from '@/components/graphNodeSpacing'
+import { ontologyGraphPositions as layoutOntologyGraph, routeOntologyGraphEdges } from '@/components/ontologyGraphLayout'
 import { useAuthStore } from '@/stores/auth'
 
 type GraphNodeType = 'component' | 'fault' | 'root-cause' | 'condition' | 'impact'
@@ -25,6 +34,8 @@ type GraphNode = {
   rawText: string
   key: string
   semanticRole?: string
+  graphOntologyId?: string
+  graphNodeTypeId?: string
 }
 
 type GraphEdge = {
@@ -52,14 +63,29 @@ type OntologyNode = {
   children?: OntologyNode[]
 }
 
+type GraphOntology = OntologyDefinition & { id: string; version: number | null }
+type NodeFormLink = { optionKey: string; nodeId: string }
+type NodeAttributeField = { name: string; type: string; kind: 'text' | 'integer' | 'number' | 'boolean'; value: string | boolean | null }
+
 type GraphPayload = {
   nodes: GraphNode[]
   edges: GraphEdge[]
   hierarchyTree?: HierarchyNode[]
   ontologyTree: OntologyNode[]
+  ontologyTreeMode?: 'legacy' | 'defined' | 'unassigned'
+  ontologies?: GraphOntology[]
   defaultNodeId: string
   stats: { nodeCount: number; edgeCount: number }
-  version?: Record<string, unknown> | null
+  version?: { versionLabel: string; versionId: string } | null
+}
+
+type KnowledgeGraph = {
+  database: string
+  name: string
+  description?: string
+  nodeCount?: number
+  edgeCount?: number
+  available?: boolean
 }
 
 type QueryStep = {
@@ -104,6 +130,8 @@ type TreeNode = {
   label: string
   nodeId?: string
   ontologyNodeId?: string
+  graphOntologyId?: string
+  graphNodeTypeId?: string
   meta?: string
   graphNodeIds: string[]
   children?: TreeNode[]
@@ -122,79 +150,7 @@ const props = withDefaults(defineProps<{
 const route = useRoute()
 const auth = useAuthStore()
 
-type RenderNode = {
-  id: string
-  name: string
-  shortName: string
-  level: string
-  x: number
-  y: number
-  r: number
-  fill: string
-}
-
-type RenderEdge = GraphEdge & {
-  path: string
-  labelText: string
-  labelX: number
-  labelY: number
-  causal: boolean
-}
-
-type OntologyMapNode = {
-  key: string
-  label: string
-  lines: string[]
-  x: number
-  y: number
-  r: number
-  fill: string
-  count: number
-}
-
-type OntologyMapEdge = {
-  key: string
-  from: string
-  to: string
-  label: string
-  startX: number
-  startY: number
-  endX: number
-  endY: number
-  labelX: number
-  labelY: number
-}
-
-type NodePoint = {
-  x: number
-  y: number
-}
-
-type DragState =
-  | {
-    kind: 'graph'
-    target: 'ontologyPage' | 'faultPage' | 'zoom'
-    id: string
-    startClientX: number
-    startClientY: number
-    originX: number
-    originY: number
-    radius: number
-    canvasWidth: number
-    scaleX: number
-    scaleY: number
-  }
-  | {
-    kind: 'ontology'
-    key: string
-    startClientX: number
-    startClientY: number
-    originX: number
-    originY: number
-    radius: number
-    scaleX: number
-    scaleY: number
-  }
+type RenderEdge = GraphEdge & CanvasEdge
 
 const query = ref('')
 const currentQuery = ref('')
@@ -204,10 +160,18 @@ const graphError = ref('')
 const queryError = ref('')
 const graph = ref<GraphPayload | null>(null)
 const queryResult = ref<QueryResult | null>(null)
+const knowledgeGraphs = ref<KnowledgeGraph[]>([])
+const selectedGraphDatabase = ref(localStorage.getItem('fmeafront-selected-graph') || '')
+const graphCatalogLoading = ref(true)
+const graphCatalogError = ref('')
 const selectedOntologyNodeId = ref('')
 const selectedFaultNodeId = ref('')
 const selectedOntologyTreeId = ref('graph-ontology-tree-root')
+const showCustomOntologyStructure = ref(false)
 const selectedFaultTreeId = ref('')
+const graphNodeSearch = ref('')
+const graphNodeSearchScopeId = ref('')
+const isGraphNodeFuzzySearch = ref(false)
 const isInitialOntologySampleMode = ref(false)
 const initialOntologySampleIds = ref<Set<string> | null>(null)
 const expandedOntologyIds = ref<string[]>([])
@@ -215,35 +179,35 @@ const expandedFaultIds = ref<string[]>([])
 const activeView = ref<AppView>(props.initialView)
 const viewportScale = ref(1)
 const viewportRef = ref<HTMLElement | null>(null)
-const graphZoomScale = ref(1)
-const ontologyMapZoomScale = ref(1)
+const pageCanvas = ref<InstanceType<typeof GraphCanvas>>()
+const zoomCanvas = ref<InstanceType<typeof GraphCanvas>>()
 const isGraphZoomOpen = ref(false)
-const graphBoardRef = ref<HTMLElement | null>(null)
-const zoomBoardRef = ref<HTMLElement | null>(null)
-const ontologyMapBoardRef = ref<HTMLElement | null>(null)
+const zoomDialogRef = ref<HTMLDialogElement>()
 const ontologyGraphPositions = ref<Record<string, NodePoint>>({})
 const faultGraphPositions = ref<Record<string, NodePoint>>({})
-const zoomGraphPositions = ref<Record<string, NodePoint>>({})
-const ontologyMapPositions = ref<Record<string, NodePoint>>({})
-const dragState = ref<DragState | null>(null)
 const lastAutoQuery = ref('')
 const nodeOperationMode = ref<'none' | 'add' | 'edit'>('none')
-const nodeFormType = ref<'属性值' | '故障现象'>('属性值')
+const nodeFormOntologyId = ref('')
+const nodeFormTypeId = ref('')
 const nodeFormName = ref('')
-const nodeFormParentId = ref('')
-const nodeFormRelationType = ref('发生阶段')
+const nodeFormLinks = ref<NodeFormLink[]>([])
+const nodeFormEditId = ref('')
+const nodeFormEditReady = ref(false)
+const nodeFormAttributes = ref<Array<Omit<NodeAttributeField, 'value'> & { value: string; initialValue: string }>>([])
+let nodeFormDetailsRequest: AbortController | null = null
 const nodeOperationError = ref('')
 const isNodeSaving = ref(false)
+
+const dialogQueryText = ref('')
+const showQueryDialog = ref(false)
+const dialogQueryResults = ref<QueryTopMatch[]>([])
+const dialogIsLoading = ref(false)
 
 const STAGE_WIDTH = 1600
 const STAGE_HEIGHT = 900
 const GRAPH_WIDTH = 1520
-const GRAPH_MAX_ZOOM = 2.4
-const GRAPH_ZOOM_STEP = 0.1
-const ONTOLOGY_MAP_WIDTH = 2400
-const ONTOLOGY_MAP_HEIGHT = 1220
-const ONTOLOGY_MAP_MAX_ZOOM = 2.2
-const ONTOLOGY_MAP_ZOOM_STEP = 0.1
+const CUSTOM_GRAPH_WIDTH = 920
+const CUSTOM_GRAPH_HEIGHT = 580
 const ONTOLOGY_TEMPLATE_TREE_ROOT_ID = 'graph-ontology-tree-root'
 const ONTOLOGY_TEMPLATE_GROUP_PREFIX = 'ontology-template-group::'
 const ONTOLOGY_TEMPLATE_LEAF_PREFIX = 'ontology-template-leaf::'
@@ -259,9 +223,6 @@ const faultChainRelationTypes = new Set([
   'YES_OR_NO',
 ])
 const faultChainRelationLabels = new Set(['故障模式', '功能', '有', '包含', '导致', '严酷度等级', '发生阶段', '发生概率', '设计措施', '是否单点'])
-const attributeLevelLabels = new Set(['属性', '属性值', '发生阶段', '发生概率', '严酷度等级', '是否单点', '设计措施'])
-const phenomenonLevelLabels = new Set(['故障现象', '组件级故障现象', '单机级故障现象', '系统级故障现象', '总体级故障现象'])
-const attributeRelationOptions = ['发生阶段', '是否单点', '严酷度等级', '发生概率', '设计措施']
 
 function isFaultChainEdge(edge: GraphEdge) {
   return faultChainRelationTypes.has(edge.relationType) || faultChainRelationLabels.has(edge.label)
@@ -284,69 +245,12 @@ function refreshInitialOntologySample() {
   initialOntologySampleIds.value = null
 }
 
-const builderOntologyNodeSpecs = [
-  { id: 'fn-left-top', name: '零部组件功能', group: '功能', x: 120, y: 120 },
-  { id: 'component-main', name: '零部组件', group: '实体对象', x: 440, y: 108 },
-  { id: 'machine-main', name: '单机', group: '实体对象', x: 274, y: 392 },
-  { id: 'fn-left-bottom', name: '单机功能', group: '功能', x: 170, y: 878 },
-  { id: 'component-fault', name: '组件级故障模式', group: '故障模式', x: 846, y: 120 },
-  { id: 'machine-fault', name: '单机级故障模式', group: '故障模式', x: 900, y: 396 },
-  { id: 'system-main', name: '系统', group: '实体对象', x: 1426, y: 108 },
-  { id: 'global-main', name: '总体', group: '实体对象', x: 1658, y: 96 },
-  { id: 'fn-global-top', name: '总体功能', group: '功能', x: 2262, y: 96 },
-  { id: 'fn-right-top', name: '系统功能', group: '功能', x: 1878, y: 96 },
-  { id: 'system-fault', name: '系统级故障模式', group: '故障模式', x: 1454, y: 394 },
-  { id: 'global-fault', name: '总体级故障模式', group: '故障模式', x: 1872, y: 392 },
-  { id: 'phen-top', name: '组件级故障现象', group: '故障现象', x: 1188, y: 214 },
-  { id: 'phen-mid', name: '单机级故障现象', group: '故障现象', x: 566, y: 666 },
-  { id: 'phen-right', name: '系统级故障现象', group: '故障现象', x: 1456, y: 666 },
-  { id: 'phen-rightmost', name: '总体级故障现象', group: '故障现象', x: 1894, y: 666 },
-  { id: 'attr-stage', name: '发生阶段', group: '属性要素', x: 538, y: 988 },
-  { id: 'attr-single', name: '是否单点', group: '属性要素', x: 880, y: 988 },
-  { id: 'attr-level', name: '严酷度等级', group: '属性要素', x: 1248, y: 988 },
-  { id: 'attr-probability', name: '发生概率', group: '属性要素', x: 1606, y: 988 },
-  { id: 'attr-solution', name: '设计措施', group: '属性要素', x: 1942, y: 988 },
-] as const
-
-const builderOntologyEdgeSpecs = [
-  { from: 'component-main', to: 'fn-left-top', label: '具有功能', relationType: 'HAS_FUNCTION' },
-  { from: 'machine-main', to: 'component-main', label: '包含', relationType: 'INCLUDE' },
-  { from: 'system-main', to: 'machine-main', label: '包含', relationType: 'INCLUDE' },
-  { from: 'machine-main', to: 'fn-left-bottom', label: '具有功能', relationType: 'HAS_FUNCTION' },
-  { from: 'component-main', to: 'component-fault', label: '存在故障', relationType: 'HAS_FAILURE_MODE' },
-  { from: 'machine-main', to: 'machine-fault', label: '存在故障', relationType: 'HAS_FAILURE_MODE' },
-  { from: 'component-fault', to: 'machine-fault', label: '导致', relationType: 'LEADS_TO' },
-  { from: 'system-main', to: 'fn-right-top', label: '具有功能', relationType: 'HAS_FUNCTION' },
-  { from: 'global-main', to: 'fn-global-top', label: '具有功能', relationType: 'HAS_FUNCTION' },
-  { from: 'system-main', to: 'system-fault', label: '存在故障', relationType: 'HAS_FAILURE_MODE' },
-  { from: 'global-main', to: 'global-fault', label: '存在故障', relationType: 'HAS_FAILURE_MODE' },
-  { from: 'global-main', to: 'system-main', label: '包含', relationType: 'INCLUDE' },
-  { from: 'machine-fault', to: 'system-fault', label: '导致', relationType: 'LEADS_TO' },
-  { from: 'system-fault', to: 'global-fault', label: '导致', relationType: 'LEADS_TO' },
-  { from: 'component-fault', to: 'phen-top', label: '有', relationType: 'HAS' },
-  { from: 'machine-fault', to: 'phen-mid', label: '有', relationType: 'HAS' },
-  { from: 'system-fault', to: 'phen-right', label: '有', relationType: 'HAS' },
-  { from: 'global-fault', to: 'phen-rightmost', label: '有', relationType: 'HAS' },
-  { from: 'machine-fault', to: 'attr-stage', label: '发生阶段', relationType: 'OCCURRENCE_STAGE' },
-  { from: 'machine-fault', to: 'attr-single', label: '是否单点', relationType: 'YES_OR_NO' },
-  { from: 'machine-fault', to: 'attr-level', label: '严酷度等级', relationType: 'LEVEL_CLASSIFICATION' },
-  { from: 'machine-fault', to: 'attr-probability', label: '发生概率', relationType: 'PROBABILITY' },
-  { from: 'machine-fault', to: 'attr-solution', label: '设计措施', relationType: 'SOLUTION' },
-] as const
-
 function builderOntologyType(group: string): GraphNodeType {
   if (group === '故障模式') return 'fault'
   if (group === '故障现象') return 'impact'
   if (group === '属性要素') return 'condition'
   if (group === '功能') return 'root-cause'
   return 'component'
-}
-
-function ontologyNodeRadius(label: string) {
-  if (label.length <= 2) return 59
-  if (label.length <= 4) return 71
-  if (label.length <= 6) return 86
-  return 106
 }
 
 const builderOntologyNodes: GraphNode[] = builderOntologyNodeSpecs.map((node) => ({
@@ -427,27 +331,70 @@ function ontologyTemplateIdForGraphNode(node: GraphNode | null | undefined) {
   return ''
 }
 
-const ontologyMapPreset: Record<string, { x: number; y: number; r: number; fill: string }> = {
-  功能: { x: 120, y: 88, r: 48, fill: '#ff2d2d' },
-  组件: { x: 120, y: 228, r: 46, fill: '#ff9b24' },
-  单机: { x: 120, y: 430, r: 48, fill: '#ff9b24' },
-  系统: { x: 700, y: 208, r: 48, fill: '#ff9b24' },
-  组件级故障模式: { x: 390, y: 228, r: 74, fill: '#5579d6' },
-  单机级故障模式: { x: 430, y: 428, r: 84, fill: '#5579d6' },
-  系统级故障模式: { x: 860, y: 428, r: 72, fill: '#5579d6' },
-  总体级故障模式: { x: 1110, y: 428, r: 72, fill: '#5579d6' },
-  发生阶段: { x: 640, y: 652, r: 52, fill: '#8bd53f' },
-  发生概率: { x: 828, y: 652, r: 52, fill: '#8bd53f' },
-  严酷度等级: { x: 1002, y: 652, r: 56, fill: '#8bd53f' },
-  是否单点: { x: 448, y: 652, r: 52, fill: '#8bd53f' },
-  设计措施: { x: 1178, y: 652, r: 56, fill: '#8bd53f' },
-}
-
 const nodeMap = computed(() => {
   const nodes = graph.value?.nodes ?? queryResult.value?.subgraph?.nodes ?? []
   return new Map(nodes.map((node) => [node.id, node] as const))
 })
+const normalizedGraphNodeSearch = computed(() => graphNodeSearch.value.trim().toLocaleLowerCase('zh-CN'))
 
+function editDistanceSimilarity(leftText: string, rightText: string) {
+  const left = Array.from(leftText)
+  const right = Array.from(rightText)
+  if (!left.length || !right.length) return left.length === right.length ? 1 : 0
+
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index)
+  for (let leftIndex = 1; leftIndex <= left.length; leftIndex += 1) {
+    const current = [leftIndex]
+    for (let rightIndex = 1; rightIndex <= right.length; rightIndex += 1) {
+      const replaceCost = left[leftIndex - 1] === right[rightIndex - 1] ? 0 : 1
+      current[rightIndex] = Math.min(
+        current[rightIndex - 1]! + 1,
+        previous[rightIndex]! + 1,
+        previous[rightIndex - 1]! + replaceCost,
+      )
+    }
+    previous = current
+  }
+
+  return 1 - previous[right.length]! / Math.max(left.length, right.length)
+}
+
+function fuzzyNameSimilarity(name: string, query: string) {
+  const normalizedName = name.toLocaleLowerCase('zh-CN').replace(/\s+/g, '')
+  const normalizedQuery = query.replace(/\s+/g, '')
+  if (!normalizedName || !normalizedQuery) return 0
+  if (normalizedName.includes(normalizedQuery)) return 1
+  if (normalizedQuery.length === 1) return 0
+
+  let bestScore = editDistanceSimilarity(normalizedName, normalizedQuery)
+  const nameCharacters = Array.from(normalizedName)
+  const queryLength = Array.from(normalizedQuery).length
+  const minimumWindowLength = Math.max(1, queryLength - 1)
+  const maximumWindowLength = Math.min(nameCharacters.length, queryLength + 1)
+
+  for (let windowLength = minimumWindowLength; windowLength <= maximumWindowLength; windowLength += 1) {
+    for (let start = 0; start + windowLength <= nameCharacters.length; start += 1) {
+      const candidate = nameCharacters.slice(start, start + windowLength).join('')
+      bestScore = Math.max(bestScore, editDistanceSimilarity(candidate, normalizedQuery))
+    }
+  }
+  return bestScore
+}
+
+const graphNodeSearchMatches = computed(() => {
+  const query = normalizedGraphNodeSearch.value
+  if (!query) return []
+  return graphNodeSearchCandidates.value
+    .map((node) => ({
+      node,
+      score: isGraphNodeFuzzySearch.value
+        ? fuzzyNameSimilarity(node.name, query)
+        : node.name.toLocaleLowerCase('zh-CN').includes(query) ? 1 : 0,
+    }))
+    .filter((item) => item.score >= 0.6)
+    .sort((left, right) => right.score - left.score || left.node.name.localeCompare(right.node.name, 'zh-CN'))
+    .map((item) => item.node)
+})
 function findSimilarParent(parent: Map<string, string>, nodeId: string) {
   let cursor = parent.get(nodeId) ?? nodeId
   const trail: string[] = []
@@ -576,36 +523,69 @@ function mergeSimilarGraphEdges(edges: GraphEdge[]) {
 
 const selectedFaultNode = computed(() => {
   const map = nodeMap.value
-  return map.get(selectedFaultNodeId.value) ?? null
+  return queryResult.value?.subgraph?.nodes.find((node) => node.id === selectedFaultNodeId.value)
+    ?? map.get(selectedFaultNodeId.value)
+    ?? null
 })
 
 const selectedOntologyNode = computed(() => nodeMap.value.get(selectedOntologyNodeId.value) ?? null)
 const selectedGraphNode = computed(() => (isOntologyView.value ? selectedOntologyNode.value : selectedFaultNode.value))
 
-function isAttributeValueNode(node: GraphNode | null | undefined) {
-  return Boolean(node && attributeLevelLabels.has(node.level))
-}
-
-function isPhenomenonNode(node: GraphNode | null | undefined) {
-  return Boolean(node && phenomenonLevelLabels.has(node.level))
-}
-
 function isFailureModeNode(node: GraphNode | null | undefined) {
   return Boolean(node && node.level.includes('故障模式'))
 }
 
-const canModifySelectedNode = computed(() => Boolean(selectedGraphNode.value))
-const canDeleteSelectedNode = computed(() => isAttributeValueNode(selectedGraphNode.value) || isPhenomenonNode(selectedGraphNode.value))
-const addParentOptions = computed(() => {
-  const nodes = graph.value?.nodes ?? []
-  return nodes
-    .filter((node) => nodeFormType.value === '属性值' ? node.level === '单机级故障模式' : isFailureModeNode(node))
-    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+const hasSelectedGraphNode = computed(() => Boolean(selectedGraphNode.value))
+const graphOntologies = computed(() => graph.value?.ontologies ?? [])
+const nodeFormOntology = computed(() => graphOntologies.value.find((item) => item.id === nodeFormOntologyId.value))
+const nodeFormTargets = computed(() => {
+  const byType = new Map<string, GraphNode[]>()
+  for (const node of graph.value?.nodes ?? []) {
+    if (node.graphOntologyId !== nodeFormOntologyId.value || !node.graphNodeTypeId) continue
+    const nodes = byType.get(node.graphNodeTypeId) ?? []
+    nodes.push(node)
+    byType.set(node.graphNodeTypeId, nodes)
+  }
+  return byType
 })
+const nodeFormRelationOptions = computed(() => {
+  const ontology = nodeFormOntology.value
+  if (!ontology) return []
+  const typeNames = new Map(ontology.nodeTypes.map((node) => [node.id, node.name]))
+  return ontology.relationTypes.flatMap((relation) => {
+    const choices = [
+      { direction: 'outgoing', ownTypeId: relation.sourceType, otherTypeId: relation.targetType },
+      { direction: 'incoming', ownTypeId: relation.targetType, otherTypeId: relation.sourceType },
+    ] as const
+    return choices
+      .filter(({ ownTypeId, otherTypeId }) => ownTypeId === nodeFormTypeId.value && nodeFormTargets.value.has(otherTypeId))
+      .map(({ direction, otherTypeId }) => {
+        const other = typeNames.get(otherTypeId)
+        const endpoints = direction === 'outgoing' ? '新节点 → ' + other : other + ' → 新节点'
+        return {
+          key: relation.id + ':' + direction,
+          label: relation.name + '（' + endpoints + '）',
+          relationId: relation.id,
+          direction,
+          targets: nodeFormTargets.value.get(otherTypeId) ?? [],
+        }
+      })
+  })
+})
+const nodeFormRelationByKey = computed(() => new Map(nodeFormRelationOptions.value.map((item) => [item.key, item])))
+const canSaveNodeForm = computed(() => Boolean(nodeFormName.value.trim()) && (
+  nodeOperationMode.value === 'edit' ? nodeFormEditReady.value && nodeFormEditId.value === selectedGraphNode.value?.id
+    : (nodeFormTypeId.value && nodeFormLinks.value.every((link) => nodeFormRelationByKey.value.get(link.optionKey)
+      ?.targets.some((target) => target.id === link.nodeId)))
+))
 
 const topMatches = computed(() => queryResult.value?.topMatches ?? [])
 const isOntologyView = computed(() => activeView.value === 'ontology')
+const isCustomGraphView = computed(() => isOntologyView.value && graph.value?.ontologyTreeMode === 'defined')
 const canEditGraph = computed(() => auth.user?.role === 'editor')
+const selectedKnowledgeGraph = computed(() => (
+  knowledgeGraphs.value.find((item) => item.database === selectedGraphDatabase.value) ?? null
+))
 const activeViewMeta = computed(() => {
   if (activeView.value === 'ontology') {
     return {
@@ -624,16 +604,15 @@ const activeViewMeta = computed(() => {
   }
 })
 
-const toneByNode = (node: Pick<GraphNode, 'label' | 'level'>) => {
-  const preset = ontologyMapPreset[getOntologyMapKey(node)]
-  if (preset) return preset.fill
+const toneByNode = (node: Pick<GraphNode, 'label' | 'level' | 'graphOntologyId' | 'graphNodeTypeId'>) => {
+  if (isCustomGraphView.value) {
+    const typeKey = JSON.stringify([node.graphOntologyId, node.graphNodeTypeId || node.label || node.level])
+    let hash = 0
+    for (const char of typeKey) hash = (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0
+    return `hsl(${hash % 360} 61% 37%)`
+  }
 
-  if (node.level.includes('故障模式')) return '#5579d6'
-  if (node.level.includes('故障现象')) return '#37b8b4'
-  if (node.level.includes('属性') || ['发生阶段', '发生概率', '严酷度等级', '是否单点', '设计措施'].some((item) => node.level.includes(item))) return '#8bd53f'
-  if (node.level.includes('功能')) return '#ff2d2d'
-  if (node.level.includes('系统') || node.level.includes('单机') || node.level.includes('组件')) return '#ff9b24'
-  return '#94a3b8'
+  return graphNodeColor(node.label, node.level)
 }
 
 const stageByLevel = (level: string) => {
@@ -682,6 +661,9 @@ function isOntologyTemplateTreeNode(treeNode: TreeNode | null | undefined) {
 
 function isOntologyTemplateRenderModeActive() {
   return isOntologyView.value
+    && graph.value?.ontologyTreeMode !== 'defined'
+    && graph.value?.ontologyTreeMode !== 'unassigned'
+    && !normalizedGraphNodeSearch.value
     && !isInitialOntologySampleMode.value
     && !selectedOntologyNodeId.value
     && isOntologyTemplateTreeNode(selectedOntologyTree.value)
@@ -722,7 +704,7 @@ function compareFocusRelatedNodes(left: GraphNode, right: GraphNode, activeNodeI
   return left.id.localeCompare(right.id)
 }
 
-function buildFocusedGraphRenderNodes(positionOverrides: Record<string, NodePoint>, activeNodeId: string) {
+function buildFocusedGraphRenderNodes(activeNodeId: string) {
   const nodes = graphSubsetNodes.value
   const focusNode = nodes.find((node) => node.id === activeNodeId) ?? nodes[0]
   if (!focusNode) return []
@@ -734,14 +716,13 @@ function buildFocusedGraphRenderNodes(positionOverrides: Record<string, NodePoin
   const ringCount = Math.max(1, Math.ceil(relatedNodes.length / ringCapacity))
   const centerX = GRAPH_WIDTH / 2
   const centerY = 360 + Math.min(ringCount, 5) * 110
-  const focusOverride = positionOverrides[focusNode.id]
   const renderNodes: RenderNode[] = [{
     id: focusNode.id,
     name: focusNode.name,
     shortName: focusNode.shortName || focusNode.name,
     level: focusNode.level,
-    x: focusOverride?.x ?? centerX,
-    y: focusOverride?.y ?? centerY,
+    x: centerX,
+    y: centerY,
     r: 62,
     fill: toneByNode(focusNode),
   }]
@@ -755,15 +736,14 @@ function buildFocusedGraphRenderNodes(positionOverrides: Record<string, NodePoin
     const angle = -Math.PI / 2 + angleOffset + (Math.PI * 2 * ringIndex) / Math.max(itemsInRing, 1)
     const horizontalRadius = 300 + ring * 175
     const verticalRadius = 190 + ring * 130
-    const override = positionOverrides[node.id]
 
     renderNodes.push({
       id: node.id,
       name: node.name,
       shortName: node.shortName || node.name,
       level: node.level,
-      x: override?.x ?? centerX + Math.cos(angle) * horizontalRadius,
-      y: override?.y ?? centerY + Math.sin(angle) * verticalRadius,
+      x: centerX + Math.cos(angle) * horizontalRadius,
+      y: centerY + Math.sin(angle) * verticalRadius,
       r: 50,
       fill: toneByNode(node),
     })
@@ -772,7 +752,7 @@ function buildFocusedGraphRenderNodes(positionOverrides: Record<string, NodePoin
   return renderNodes
 }
 
-function buildFaultChainRenderNodes(positionOverrides: Record<string, NodePoint>, activeNodeId: string) {
+function buildFaultChainRenderNodes(activeNodeId: string) {
   const nodes = graphSubsetNodes.value
   const edges = graphSubsetEdges.value
   const nodeById = new Map(nodes.map((node) => [node.id, node] as const))
@@ -865,16 +845,23 @@ function buildFaultChainRenderNodes(positionOverrides: Record<string, NodePoint>
     supportByAnchor.set(anchor, current)
   }
 
-  for (const [anchor, supports] of supportByAnchor) {
+  const supportAnchors = Array.from(supportByAnchor).sort(([left], [right]) => (
+    Number(right === focusNode.id) - Number(left === focusNode.id)
+    || Number(right === anchorId) - Number(left === anchorId)
+    || left.localeCompare(right)
+  ))
+  for (const [anchor, supports] of supportAnchors) {
     const anchorPosition = defaultPositions.get(anchor)
     if (!anchorPosition) continue
     supports
-      .sort((left, right) => left.edge.label.localeCompare(right.edge.label, 'zh-CN'))
-      .forEach(({ node }, index) => {
+      .sort((left, right) => left.edge.label.localeCompare(right.edge.label, 'zh-CN')
+        || left.node.id.localeCompare(right.node.id))
+      .filter(({ node }) => !defaultPositions.has(node.id))
+      .forEach(({ node }, index, unplacedSupports) => {
         const ringCapacity = 8
         const ring = Math.floor(index / ringCapacity)
         const ringIndex = index % ringCapacity
-        const itemsInRing = Math.min(ringCapacity, supports.length - ring * ringCapacity)
+        const itemsInRing = Math.min(ringCapacity, unplacedSupports.length - ring * ringCapacity)
         const angle = -Math.PI / 2 + (Math.PI * 2 * ringIndex) / Math.max(1, itemsInRing)
         const horizontalRadius = 190 + ring * 150
         const verticalRadius = 175 + ring * 125
@@ -889,6 +876,14 @@ function buildFaultChainRenderNodes(positionOverrides: Record<string, NodePoint>
     const anchorPosition = defaultPositions.get(anchorId) ?? { x: GRAPH_WIDTH / 2, y: 500 }
     defaultPositions.set(focusNode.id, { x: anchorPosition.x, y: anchorPosition.y - 180 })
   }
+
+  const nextRowY = Math.max(...Array.from(defaultPositions.values(), (point) => point.y)) + 180
+  nodes.filter((node) => !defaultPositions.has(node.id)).forEach((node, index) => {
+    defaultPositions.set(node.id, {
+      x: 260 + (index % 5) * 165,
+      y: nextRowY + Math.floor(index / 5) * 165,
+    })
+  })
 
   const layoutPoints = Array.from(defaultPositions.values())
   const minimumX = Math.min(...layoutPoints.map((point) => point.x))
@@ -914,198 +909,151 @@ function buildFaultChainRenderNodes(positionOverrides: Record<string, NodePoint>
     }
   }
 
-  return nodes.flatMap((node) => {
-    const defaultPosition = defaultPositions.get(node.id)
-    if (!defaultPosition) return []
-    const override = positionOverrides[node.id]
-    return [{
+  const renderNodes = nodes.map((node) => {
+    const position = defaultPositions.get(node.id)!
+    return {
       id: node.id,
       name: node.name,
       shortName: node.shortName || node.name,
       level: node.level,
-      x: override?.x ?? defaultPosition.x,
-      y: override?.y ?? defaultPosition.y,
-      r: activeNodeId === node.id ? 62 : backboneIds.has(node.id) ? 54 : 46,
+      ...position,
+      r: node.id === focusNode.id ? 62 : backboneIds.has(node.id) ? 54 : 46,
       fill: toneByNode(node),
-    }]
+    }
+  })
+  if (isOntologyView.value) return renderNodes
+
+  const placementPriority = (id: string) => {
+    if (id === focusNode.id) return 0
+    return backboneIds.has(id) ? 1 : 2
+  }
+  renderNodes.sort((left, right) => placementPriority(left.id) - placementPriority(right.id))
+  return separateGraphNodes(renderNodes)
+}
+
+function buildSearchGraphRenderNodes(activeNodeId: string) {
+  const nodes = graphSubsetNodes.value
+  if (!nodes.length) return []
+
+  const columnCount = Math.min(5, Math.max(1, Math.ceil(Math.sqrt(nodes.length))))
+  const horizontalGap = 250
+  const verticalGap = 180
+  const rowCount = Math.ceil(nodes.length / columnCount)
+  const startY = Math.max(180, 480 - ((rowCount - 1) * verticalGap) / 2)
+
+  return nodes.map((node, index) => {
+    const row = Math.floor(index / columnCount)
+    const column = index % columnCount
+    const itemsInRow = Math.min(columnCount, nodes.length - row * columnCount)
+    const startX = GRAPH_WIDTH / 2 - ((itemsInRow - 1) * horizontalGap) / 2
+    return {
+      id: node.id,
+      name: node.name,
+      shortName: node.shortName || node.name,
+      level: node.level,
+      x: startX + column * horizontalGap,
+      y: startY + row * verticalGap,
+      r: activeNodeId === node.id ? 60 : 52,
+      fill: toneByNode(node),
+    }
   })
 }
 
-function buildRenderNodes(positionOverrides: Record<string, NodePoint>, activeNodeId: string) {
+const customGraphBaseNodes = computed(() => customSchemaGraph.value?.nodes ?? graphSubsetNodes.value.map((node) => ({
+  id: node.id,
+  name: node.name,
+  shortName: node.shortName || node.name,
+  level: node.level,
+  x: 0,
+  y: 0,
+  r: node.id === graphActiveNodeId.value ? 58 : 50,
+  fill: toneByNode(node),
+})))
+
+const customGraphPositions = computed(() => layoutOntologyGraph(
+  customGraphBaseNodes.value, graphSubsetEdges.value, graphActiveNodeId.value, CUSTOM_GRAPH_WIDTH, CUSTOM_GRAPH_HEIGHT,
+))
+
+function buildRenderNodes(activeNodeId: string) {
+  if (isCustomGraphView.value) {
+    const positions = customGraphPositions.value
+    return customGraphBaseNodes.value.map((node) => ({ ...node, ...positions.get(node.id) }))
+  }
+
+  if (isOntologyView.value && normalizedGraphNodeSearch.value) {
+    return buildSearchGraphRenderNodes(activeNodeId)
+  }
+
   if (isOntologyTemplateRenderModeActive()) {
-    return graphSubsetNodes.value.map((node) => {
-      const override = positionOverrides[node.id]
-      return {
-        id: node.id,
-        name: node.name,
-        shortName: node.shortName || node.name,
-        level: node.level,
-        x: override?.x ?? node.x,
-        y: override?.y ?? node.y,
-        r: activeNodeId === node.id ? ontologyNodeRadius(node.name) + 8 : ontologyNodeRadius(node.name),
-        fill: toneByNode(node),
-      }
-    })
+    return faultOntologyNodes(graphSubsetNodes.value, activeNodeId)
   }
 
   if (isFocusedOntologyGraphRenderMode(activeNodeId)) {
-    return buildFocusedGraphRenderNodes(positionOverrides, activeNodeId)
+    return buildFocusedGraphRenderNodes(activeNodeId)
   }
 
-  return buildFaultChainRenderNodes(positionOverrides, activeNodeId)
+  return buildFaultChainRenderNodes(activeNodeId)
 }
 
-function buildRenderEdges(edges: GraphEdge[], map: Map<string, RenderNode>) {
+function buildRenderEdges(edges: GraphEdge[], map: Map<string, RenderNode>, width: number, height: number): RenderEdge[] {
+  if (isCustomGraphView.value) {
+    const labeledEdges = edges.map((edge) => ({
+      ...edge,
+      labelText: edge.rawRelationType?.trim() || edge.label?.trim() || edge.relationType,
+      causal: false,
+    }))
+    return routeOntologyGraphEdges(labeledEdges, map, width, height)
+  }
+
+  const template = isOntologyTemplateRenderModeActive()
   return edges.flatMap((edge) => {
     const source = map.get(edge.from)
     const target = map.get(edge.to)
     if (!source || !target) return []
 
-    const dx = target.x - source.x
-    const dy = target.y - source.y
-    const length = Math.sqrt(dx * dx + dy * dy) || 1
-    const unitX = dx / length
-    const unitY = dy / length
-    const startX = source.x + unitX * source.r
-    const startY = source.y + unitY * source.r
-    const endX = target.x - unitX * target.r
-    const endY = target.y - unitY * target.r
-    const normalX = -unitY
-    const normalY = unitX
-    const labelOffset = 18
-    const causal = !isOntologyView.value && isCausalEdge(edge)
-
+    const labelText = edge.label || edge.relationType
+    const link = template
+      ? faultOntologyLink(source, target, labelText, map)
+      : straightGraphLink(source, target, isOntologyView.value ? 18 : 23)
     return [{
       ...edge,
-      path: `M ${startX} ${startY} L ${endX} ${endY}`,
-      labelText: edge.label || edge.relationType,
-      labelX: (startX + endX) / 2 + normalX * labelOffset,
-      labelY: (startY + endY) / 2 + normalY * labelOffset,
-      causal,
+      ...link,
+      labelText,
+      causal: !isOntologyView.value && isCausalEdge(edge),
     }]
   })
 }
 
+const graphDragPreview = shallowRef<{ unchanged: RenderEdge[]; incident: GraphEdge[] }>()
+
 function measureGraphCanvasHeight(nodes: RenderNode[]) {
-  if (!nodes.length) return 960
-  const bottom = Math.max(...nodes.map((node) => node.y + node.r + 140))
-  return Math.max(960, bottom)
+  const minimum = isCustomGraphView.value ? CUSTOM_GRAPH_HEIGHT : 960
+  return nodes.reduce((height, node) => Math.max(height, node.y + node.r + 140), minimum)
 }
 
 function measureGraphCanvasWidth(nodes: RenderNode[]) {
-  if (!nodes.length) return GRAPH_WIDTH
-  const right = Math.max(...nodes.map((node) => node.x + node.r + 140))
-  return Math.max(GRAPH_WIDTH, right)
+  const minimum = isCustomGraphView.value ? CUSTOM_GRAPH_WIDTH : GRAPH_WIDTH
+  return nodes.reduce((width, node) => Math.max(width, node.x + node.r + 140), minimum)
 }
 
 const currentPageGraphPositions = computed(() => (isOntologyView.value ? ontologyGraphPositions.value : faultGraphPositions.value))
 
-const pageRenderNodes = computed<RenderNode[]>(() => buildRenderNodes(currentPageGraphPositions.value, graphActiveNodeId.value))
-const pageRenderNodeMap = computed(() => new Map(pageRenderNodes.value.map((node) => [node.id, node] as const)))
-const pageRenderEdges = computed<RenderEdge[]>(() => buildRenderEdges(graphSubsetEdges.value, pageRenderNodeMap.value))
-const pageGraphCanvasHeight = computed(() => measureGraphCanvasHeight(pageRenderNodes.value))
-const pageGraphCanvasWidth = computed(() => measureGraphCanvasWidth(pageRenderNodes.value))
-
-const zoomRenderNodes = computed<RenderNode[]>(() => buildRenderNodes(zoomGraphPositions.value, graphActiveNodeId.value))
-const zoomRenderNodeMap = computed(() => new Map(zoomRenderNodes.value.map((node) => [node.id, node] as const)))
-const zoomRenderEdges = computed<RenderEdge[]>(() => buildRenderEdges(graphSubsetEdges.value, zoomRenderNodeMap.value))
-const zoomGraphCanvasHeight = computed(() => measureGraphCanvasHeight(zoomRenderNodes.value))
-const zoomGraphCanvasWidth = computed(() => measureGraphCanvasWidth(zoomRenderNodes.value))
-
-const pageGraphSvgStyle = computed(() => ({
-  width: `${pageGraphCanvasWidth.value * graphZoomScale.value}px`,
-  minWidth: `${pageGraphCanvasWidth.value * graphZoomScale.value}px`,
-  height: `${pageGraphCanvasHeight.value * graphZoomScale.value}px`,
-}))
-
-const zoomGraphSvgStyle = computed(() => ({
-  width: `${zoomGraphCanvasWidth.value * graphZoomScale.value}px`,
-  minWidth: `${zoomGraphCanvasWidth.value * graphZoomScale.value}px`,
-  height: `${zoomGraphCanvasHeight.value * graphZoomScale.value}px`,
-}))
-
-const graphZoomLabel = computed(() => `${Math.round(graphZoomScale.value * 100)}%`)
-
-const ontologyMapSvgStyle = computed(() => ({
-  width: `${ONTOLOGY_MAP_WIDTH * ontologyMapZoomScale.value}px`,
-  minWidth: `${ONTOLOGY_MAP_WIDTH * ontologyMapZoomScale.value}px`,
-  height: `${ONTOLOGY_MAP_HEIGHT * ontologyMapZoomScale.value}px`,
-}))
-
-const ontologyMapZoomLabel = computed(() => `${Math.round(ontologyMapZoomScale.value * 100)}%`)
-
-function getOntologyMapKey(node: Pick<GraphNode, 'label' | 'level'>) {
-  const directLabel = node.label?.trim() || ''
-  if (directLabel && ontologyMapPreset[directLabel]) return directLabel
-
-  const levelLabel = node.level?.trim() || ''
-  if (levelLabel && ontologyMapPreset[levelLabel]) return levelLabel
-
-  return directLabel || levelLabel
-}
-
-function wrapOntologyMapLabel(label: string) {
-  if (label.endsWith('级故障模式')) {
-    const prefix = label.slice(0, label.indexOf('故障模式'))
-    return [prefix, '故障模式']
-  }
-
-  if (label.length <= 4) return [label]
-
-  const midpoint = Math.ceil(label.length / 2)
-  return [label.slice(0, midpoint), label.slice(midpoint)]
-}
-
-const ontologyMapNodes = computed<OntologyMapNode[]>(() => {
-  return builderOntologyNodes.map((node) => {
-    const override = ontologyMapPositions.value[node.id]
-    return {
-      key: node.id,
-      label: node.name,
-      lines: wrapOntologyMapLabel(node.name),
-      x: override?.x ?? node.x,
-      y: override?.y ?? node.y,
-      r: ontologyNodeRadius(node.name),
-      fill: toneByNode(node),
-      count: 0,
-    }
-  })
+// Keep the automatic layout stable while moving a single node in either canvas.
+const layoutNodes = computed(() => buildRenderNodes(graphActiveNodeId.value))
+const pageRenderNodes = computed<RenderNode[]>(() => {
+  const positions = currentPageGraphPositions.value
+  return layoutNodes.value.map((node) => positions[node.id] ? { ...node, ...positions[node.id] } : node)
 })
-
-const ontologyMapNodeMap = computed(() => new Map(ontologyMapNodes.value.map((node) => [node.key, node] as const)))
-
-const ontologyMapEdges = computed<OntologyMapEdge[]>(() => {
-  return builderOntologyEdges.flatMap((edge) => {
-    const source = ontologyMapNodeMap.value.get(edge.from)
-    const target = ontologyMapNodeMap.value.get(edge.to)
-    if (!source || !target) return []
-
-    const dx = target.x - source.x
-    const dy = target.y - source.y
-    const length = Math.hypot(dx, dy) || 1
-    const unitX = dx / length
-    const unitY = dy / length
-    const startX = source.x + unitX * (source.r + 4)
-    const startY = source.y + unitY * (source.r + 4)
-    const endX = target.x - unitX * (target.r + 4)
-    const endY = target.y - unitY * (target.r + 4)
-    const normalX = -unitY
-    const normalY = unitX
-    const labelOffset = Math.abs(dx) > Math.abs(dy) ? -18 : 18
-
-    return [{
-      key: `${edge.from}-${edge.to}-${edge.label}`,
-      from: edge.from,
-      to: edge.to,
-      label: edge.label,
-      startX,
-      startY,
-      endX,
-      endY,
-      labelX: (startX + endX) / 2 + normalX * labelOffset,
-      labelY: (startY + endY) / 2 + normalY * labelOffset,
-    }]
-  })
+const pageRenderNodeMap = computed(() => new Map(pageRenderNodes.value.map((node) => [node.id, node] as const)))
+const pageRenderEdges = computed(() => {
+  const preview = graphDragPreview.value
+  const edges = buildRenderEdges(
+    preview?.incident ?? graphSubsetEdges.value,
+    pageRenderNodeMap.value,
+    measureGraphCanvasWidth(pageRenderNodes.value),
+    measureGraphCanvasHeight(pageRenderNodes.value),
+  )
+  return preview ? [...preview.unchanged, ...edges] : edges
 })
 
 function buildTreeLabel(name: string, level?: string) {
@@ -1145,7 +1093,7 @@ function collectTreeNodeIds(nodes: TreeNode[]) {
 function countGraphRelations(nodeIds: string[]) {
   if (!graph.value || !nodeIds.length) return 0
   const ids = new Set(nodeIds)
-  return graph.value.edges.filter((edge) => !isSimilarEdge(edge) && (ids.has(edge.from) || ids.has(edge.to))).length
+  return graph.value.edges.filter((edge) => (isCustomGraphView.value || !isSimilarEdge(edge)) && (ids.has(edge.from) || ids.has(edge.to))).length
 }
 
 function formatGraphMeta(nodeIds: string[]) {
@@ -1399,23 +1347,80 @@ function buildGraphOntologyTree(): TreeNode | null {
     }
   }
 
-  const children: TreeNode[] = builderOntologyGroupOrder.map((group) => {
-    const groupNodes = builderOntologyNodes
-      .filter((node) => node.level === group)
-      .sort(compareOntologyTemplateTreeNode)
-    const leafNodes = groupNodes.map((node) => makeTemplateNode(node))
-    return makeGroupNode(group, leafNodes)
-  })
+  const children: TreeNode[] = []
+  const mode = graph.value?.ontologyTreeMode
+  if (mode === 'defined') {
+    const nodesByOntology = new Map<string, Map<string, GraphNode[]>>()
+    for (const node of graphNodes) {
+      if (!node.graphOntologyId || !node.graphNodeTypeId) continue
+      const byType = nodesByOntology.get(node.graphOntologyId) ?? new Map<string, GraphNode[]>()
+      const instances = byType.get(node.graphNodeTypeId) ?? []
+      instances.push(node)
+      byType.set(node.graphNodeTypeId, instances)
+      nodesByOntology.set(node.graphOntologyId, byType)
+    }
+    for (const ontology of graphOntologies.value) {
+      const typeNodes = ontology.nodeTypes.map((type) => {
+        const instances = nodesByOntology.get(ontology.id)?.get(type.id) ?? []
+        const graphNodeIds = instances.map((node) => node.id)
+        return {
+          id: ontologyTypeTreeId(ontology.id, type.id),
+          label: type.name,
+          graphOntologyId: ontology.id,
+          graphNodeTypeId: type.id,
+          meta: graphNodeIds.length + ' 个节点',
+          graphNodeIds,
+          children: instances.map((node) => makeGraphDataNode(node)),
+        }
+      })
+      children.push({
+        id: 'graph-ontology::' + ontology.id,
+        label: ontology.name,
+        graphOntologyId: ontology.id,
+        meta: ontology.version === null ? undefined : 'V' + ontology.version,
+        graphNodeIds: typeNodes.flatMap((node) => node.graphNodeIds),
+        children: typeNodes,
+      })
+    }
+  } else if (mode !== 'unassigned') {
+    children.push(...builderOntologyGroupOrder.map((group) => {
+      const groupNodes = builderOntologyNodes
+        .filter((node) => node.level === group)
+        .sort(compareOntologyTemplateTreeNode)
+      const leafNodes = groupNodes.map((node) => makeTemplateNode(node))
+      return makeGroupNode(group, leafNodes)
+    }))
+  }
   const unmatchedNodes = graphNodes
     .filter((node) => !matchedGraphIds.has(node.id))
     .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
   if (unmatchedNodes.length) {
+    const unmatchedByType = new Map<string, TreeNode[]>()
+    for (const node of unmatchedNodes) {
+      const type = node.label || node.level || '未分类'
+      const instances = unmatchedByType.get(type) ?? []
+      instances.push(makeGraphDataNode(node))
+      unmatchedByType.set(type, instances)
+    }
+    const typeNodes = [...unmatchedByType.entries()]
+      .sort(([left], [right]) => left.localeCompare(right, 'zh-CN'))
+      .map(([type, instances]) => {
+        const graphNodeIds = instances.flatMap((instance) => instance.graphNodeIds)
+        return {
+          id: `ontology-graph-type::${type}`,
+          label: type,
+          meta: formatGraphMeta(graphNodeIds),
+          graphNodeIds,
+          children: instances,
+        }
+      })
+    const graphNodeIds = unmatchedNodes.map((node) => node.id)
     children.push({
       id: 'ontology-template-group::unmatched-graph-data',
       label: '其他图谱数据',
-      meta: formatGraphMeta(unmatchedNodes.map((node) => node.id)),
-      graphNodeIds: unmatchedNodes.map((node) => node.id),
-      children: unmatchedNodes.map((node) => makeGraphDataNode(node)),
+      meta: formatGraphMeta(graphNodeIds),
+      graphNodeIds,
+      children: typeNodes,
     })
   }
   const allGraphNodeIds = graphNodes.map((node) => node.id)
@@ -1423,13 +1428,25 @@ function buildGraphOntologyTree(): TreeNode | null {
   return {
     id: ONTOLOGY_TEMPLATE_TREE_ROOT_ID,
     label: '图谱树',
-    meta: `${graph.value?.stats.nodeCount ?? 0} 个节点 / ${graphEdges.filter((edge) => !isSimilarEdge(edge)).length} 条关系`,
+    meta: `${graph.value?.stats.nodeCount ?? 0} 个节点 / ${mode === 'defined' ? graphEdges.length : graphEdges.filter((edge) => !isSimilarEdge(edge)).length} 条关系`,
     graphNodeIds: allGraphNodeIds.length ? allGraphNodeIds : collectTreeNodeIds(children),
     children,
   }
 }
 
-const faultTree = computed(() => buildFaultTree())
+const faultTree = computed(() => {
+  const tree = buildFaultTree()
+  const focus = selectedFaultNode.value
+  if (!tree || !focus || findTreePath(tree, (node) => node.nodeId === focus.id).length) return tree
+  return {
+    id: 'fault-focus::' + focus.id,
+    nodeId: focus.id,
+    label: buildTreeLabel(focus.name, focus.level),
+    meta: '当前焦点',
+    graphNodeIds: [focus.id],
+    children: [tree],
+  }
+})
 const graphOntologyTree = computed(() => buildGraphOntologyTree())
 
 const ontologyTreeNodeMap = computed(() => {
@@ -1443,6 +1460,19 @@ const ontologyTreeNodeMap = computed(() => {
 
   visit(graphOntologyTree.value)
   return map
+})
+
+const graphNodeSearchScope = computed(() => ontologyTreeNodeMap.value.get(graphNodeSearchScopeId.value))
+const graphNodeSearchCandidates = computed(() => {
+  const scope = graphNodeSearchScope.value
+  if (!scope) return graph.value?.nodes ?? []
+
+  const scopeIds = isOntologyTemplateGroupTreeNode(scope)
+    ? (scope.children ?? []).flatMap((child) => child.graphNodeIds)
+    : scope.graphNodeIds
+  return [...new Set(scopeIds)]
+    .map((id) => nodeMap.value.get(id))
+    .filter((node): node is GraphNode => node !== undefined)
 })
 
 const ontologyTreeIdByNodeId = computed(() => {
@@ -1487,6 +1517,55 @@ const faultTreeIdByNodeId = computed(() => {
 })
 
 const selectedOntologyTree = computed(() => ontologyTreeNodeMap.value.get(selectedOntologyTreeId.value) ?? graphOntologyTree.value)
+
+function ontologyTypeTreeId(ontologyId: string, typeId: string) {
+  return 'graph-ontology-type::' + JSON.stringify([ontologyId, typeId])
+}
+
+function canShowCustomSchema(treeNode: TreeNode | null | undefined) {
+  return Boolean(isCustomGraphView.value && graphOntologies.value.length && treeNode && !treeNode.nodeId
+    && (treeNode.id === ONTOLOGY_TEMPLATE_TREE_ROOT_ID || treeNode.graphOntologyId))
+}
+
+const canToggleCustomSchema = computed(() => !normalizedGraphNodeSearch.value && canShowCustomSchema(selectedOntologyTree.value))
+
+const customSchemaGraph = computed(() => {
+  if (!showCustomOntologyStructure.value || !canToggleCustomSchema.value) return null
+  const tree = selectedOntologyTree.value!
+  const ontologies = graphOntologies.value.filter((ontology) => !tree.graphOntologyId || ontology.id === tree.graphOntologyId)
+  const nodes: RenderNode[] = []
+  const edges: GraphEdge[] = []
+  for (const ontology of ontologies) {
+    const activeType = tree.graphNodeTypeId
+    const ids = new Set(ontology.nodeTypes.map((type) => type.id))
+    const visibleIds = new Set(activeType ? [activeType] : ids)
+    for (const relation of ontology.relationTypes) {
+      if (!ids.has(relation.sourceType) || !ids.has(relation.targetType)) continue
+      if (activeType && relation.sourceType !== activeType && relation.targetType !== activeType) continue
+      visibleIds.add(relation.sourceType)
+      visibleIds.add(relation.targetType)
+      edges.push({
+        from: ontologyTypeTreeId(ontology.id, relation.sourceType),
+        to: ontologyTypeTreeId(ontology.id, relation.targetType),
+        label: relation.name,
+        relationType: relation.id,
+        strength: 'normal',
+      })
+    }
+    for (const type of ontology.nodeTypes) {
+      if (!visibleIds.has(type.id)) continue
+      const characters = Array.from(type.name)
+      nodes.push({
+        id: ontologyTypeTreeId(ontology.id, type.id), name: type.name,
+        shortName: characters.length > 8 ? `${characters.slice(0, 7).join('')}…` : type.name,
+        level: ontologies.length > 1 ? ontology.name : '', x: 0, y: 0,
+        r: type.id === activeType ? 64 : 56,
+        fill: toneByNode({ label: type.name, level: type.name, graphOntologyId: ontology.id, graphNodeTypeId: type.id }),
+      })
+    }
+  }
+  return { nodes, edges, activeNodeId: tree.graphNodeTypeId ? tree.id : '' }
+})
 
 const ontologyTemplateRenderNodeIds = computed(() => {
   if (!isOntologyTemplateRenderModeActive()) return new Set<string>()
@@ -1548,12 +1627,14 @@ const currentFocusLabel = computed(() => {
 
 const graphActiveNodeId = computed(() => {
   if (isOntologyTemplateRenderModeActive()) return selectedOntologyTree.value?.ontologyNodeId ?? ''
+  if (isCustomGraphView.value) return customSchemaGraph.value?.activeNodeId ?? selectedOntologyNodeId.value
   if (isOntologyView.value) return selectedOntologyNodeId.value ? normalizeGraphNodeId(selectedOntologyNodeId.value) : ''
-  return selectedFaultNodeId.value ? normalizeGraphNodeId(selectedFaultNodeId.value) : ''
+  return selectedFaultNodeId.value
 })
 
 const graphSubsetIds = computed(() => {
   if (isOntologyView.value) {
+    if (normalizedGraphNodeSearch.value) return new Set(graphNodeSearchMatches.value.map((node) => node.id))
     if (isOntologyTemplateRenderModeActive()) return new Set(ontologyTemplateRenderNodeIds.value)
     if (!graph.value?.nodes.length) return new Set<string>()
     if (isInitialOntologySampleMode.value && initialOntologySampleIds.value?.size) {
@@ -1563,29 +1644,18 @@ const graphSubsetIds = computed(() => {
     const focusTreeNode = selectedOntologyTree.value ?? graphOntologyTree.value
     if (!focusTreeNode) return new Set(graph.value.nodes.map((node) => node.id))
 
-    if (selectedOntologyNodeId.value) {
-      const baseIds = expandGraphIdsWithSimilarGroups(new Set<string>([selectedOntologyNodeId.value]))
-      const ids = new Set(baseIds)
-      for (const edge of graph.value.edges) {
-        if (isSimilarEdge(edge)) continue
-        if (baseIds.has(edge.from) || baseIds.has(edge.to)) {
-          ids.add(edge.from)
-          ids.add(edge.to)
-        }
-      }
-      return expandGraphIdsWithSimilarGroups(ids)
-    }
-
-    const baseIds = expandGraphIdsWithSimilarGroups(new Set(focusTreeNode.graphNodeIds))
+    const custom = isCustomGraphView.value
+    const selection = new Set(selectedOntologyNodeId.value ? [selectedOntologyNodeId.value] : focusTreeNode.graphNodeIds)
+    const baseIds = custom ? selection : expandGraphIdsWithSimilarGroups(selection)
     const ids = new Set(baseIds)
     for (const edge of graph.value.edges) {
-      if (isSimilarEdge(edge)) continue
+      if (!custom && isSimilarEdge(edge)) continue
       if (baseIds.has(edge.from) || baseIds.has(edge.to)) {
         ids.add(edge.from)
         ids.add(edge.to)
       }
     }
-    return expandGraphIdsWithSimilarGroups(ids)
+    return custom ? ids : expandGraphIdsWithSimilarGroups(ids)
   }
 
   if (!graph.value?.nodes.length) return new Set<string>()
@@ -1627,6 +1697,10 @@ const graphSubsetNodes = computed(() => {
   }
   if (!graph.value) return []
   const ids = graphSubsetIds.value
+  if (isOntologyView.value && normalizedGraphNodeSearch.value) {
+    return graphNodeSearchMatches.value
+  }
+  if (isCustomGraphView.value) return graph.value.nodes.filter((node) => ids.has(node.id))
   if (isOntologyView.value) return mergeSimilarGraphNodes(graph.value.nodes.filter((node) => ids.has(node.id)))
   if (!queryResult.value && !selectedFaultNodeId.value) return []
   const connectedIds = new Set<string>()
@@ -1641,6 +1715,7 @@ const graphSubsetNodes = computed(() => {
 })
 
 const graphSubsetEdges = computed(() => {
+  if (customSchemaGraph.value) return customSchemaGraph.value.edges
   if (isOntologyTemplateRenderModeActive()) {
     const ids = ontologyTemplateRenderNodeIds.value
     return builderOntologyEdges.filter((edge) => ids.has(edge.from) && ids.has(edge.to))
@@ -1649,6 +1724,10 @@ const graphSubsetEdges = computed(() => {
   if (isOntologyView.value) {
     if (!graph.value) return []
     const ids = graphSubsetIds.value
+    if (isCustomGraphView.value) return graph.value.edges.filter((edge) => ids.has(edge.from) && ids.has(edge.to))
+    if (normalizedGraphNodeSearch.value) {
+      return graph.value.edges.filter((edge) => !isSimilarEdge(edge) && ids.has(edge.from) && ids.has(edge.to))
+    }
     return mergeSimilarGraphEdges(graph.value.edges.filter((edge) => ids.has(edge.from) && ids.has(edge.to)))
   }
 
@@ -1699,27 +1778,25 @@ function syncFaultExpandedState(focusNodeId = selectedFaultNodeId.value) {
   expandedFaultIds.value = Array.from(nextExpanded)
 }
 
-function setGraphNodePosition(target: 'ontologyPage' | 'faultPage' | 'zoom', id: string, point: NodePoint) {
-  if (target === 'ontologyPage') {
-    ontologyGraphPositions.value = {
-      ...ontologyGraphPositions.value,
-      [id]: point,
-    }
-    return
+function setGraphNodePosition(id: string, point: NodePoint) {
+  const active = pageRenderNodeMap.value.get(id)
+  if (!active) return
+  if (isCustomGraphView.value) {
+    // Custom link routing needs space for labels at the edges of the layout.
+    const margin = active.r + 48
+    point = { x: Math.max(point.x, margin), y: Math.max(point.y, margin) }
   }
+  if (!canPlaceGraphNode(pageRenderNodes.value, active, point.x, point.y, 12)) return
 
-  if (target === 'faultPage') {
-    faultGraphPositions.value = {
-      ...faultGraphPositions.value,
-      [id]: point,
+  if (isCustomGraphView.value && !graphDragPreview.value && graphSubsetEdges.value.length > 300) {
+    // Route only incident edges during a drag, then check all obstacles on release.
+    const incident = (edge: GraphEdge) => edge.from === id || edge.to === id
+    graphDragPreview.value = {
+      unchanged: pageRenderEdges.value.filter((edge) => !incident(edge)),
+      incident: graphSubsetEdges.value.filter(incident),
     }
-    return
   }
-
-  zoomGraphPositions.value = {
-    ...zoomGraphPositions.value,
-    [id]: point,
-  }
+  currentPageGraphPositions.value[id] = point
 }
 
 function applyGraphPayload(nextGraph: GraphPayload, focusNodeId = '') {
@@ -1728,6 +1805,7 @@ function applyGraphPayload(nextGraph: GraphPayload, focusNodeId = '') {
   if (focusNodeId && nodeMap.value.has(focusNodeId)) {
     isInitialOntologySampleMode.value = false
     if (isOntologyView.value) {
+      showCustomOntologyStructure.value = false
       selectedOntologyNodeId.value = focusNodeId
       selectedOntologyTreeId.value = ontologyTreeIdByNodeId.value.get(focusNodeId) ?? selectedOntologyTreeId.value
     } else {
@@ -1745,15 +1823,64 @@ function graphPayloadFromResponse(payload: Record<string, any>): GraphPayload | 
 
 type LoadGraphOptions = {
   resetViewState?: boolean
+  force?: boolean
+}
+
+function graphHeaders(headers: Record<string, string> = {}) {
+  const database = selectedGraphDatabase.value.trim()
+  return database ? { ...headers, 'X-KG-Database': database } : headers
+}
+
+async function loadGraphCatalog() {
+  graphCatalogLoading.value = true
+  graphCatalogError.value = ''
+  try {
+    const response = await fetch('/api/graphs', { cache: 'no-store' })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload?.message || '图谱列表读取失败')
+    knowledgeGraphs.value = Array.isArray(payload?.graphs) ? payload.graphs as KnowledgeGraph[] : []
+    const exists = knowledgeGraphs.value.some((item) => item.database === selectedGraphDatabase.value)
+    if (!exists) selectedGraphDatabase.value = String(payload?.defaultDatabase || knowledgeGraphs.value[0]?.database || '')
+    if (selectedGraphDatabase.value) localStorage.setItem('fmeafront-selected-graph', selectedGraphDatabase.value)
+    else localStorage.removeItem('fmeafront-selected-graph')
+  } catch (error) {
+    graphCatalogError.value = error instanceof Error ? error.message : '图谱列表读取失败'
+  } finally {
+    graphCatalogLoading.value = false
+  }
+}
+
+async function changeKnowledgeGraph(event: Event) {
+  const database = String((event.target as HTMLSelectElement).value || '').trim()
+  if (!database || database === selectedGraphDatabase.value || isLoading.value || isQuerying.value || dialogIsLoading.value) return
+  if (isNodeSaving.value) return
+  cancelNodeOperation()
+  selectedGraphDatabase.value = database
+  localStorage.setItem('fmeafront-selected-graph', database)
+  graph.value = null
+  queryResult.value = null
+  currentQuery.value = ''
+  showQueryDialog.value = false
+  dialogQueryResults.value = []
+  dialogQueryText.value = ''
+  selectedOntologyNodeId.value = ''
+  selectedFaultNodeId.value = ''
+  selectedOntologyTreeId.value = ONTOLOGY_TEMPLATE_TREE_ROOT_ID
+  graphNodeSearchScopeId.value = ''
+  selectedFaultTreeId.value = ''
+  ontologyGraphPositions.value = {}
+  faultGraphPositions.value = {}
+  const loaded = await loadGraph({ resetViewState: true, force: true })
+  if (loaded && activeView.value === 'fault' && query.value.trim()) await runQuery()
 }
 
 async function loadGraph(options: LoadGraphOptions = {}) {
-  const { resetViewState = true } = options
-  if (graph.value) return true
+  const { resetViewState = true, force = false } = options
+  if (graph.value && !force) return true
   graphError.value = ''
   isLoading.value = true
   try {
-    const response = await fetch('/api/graph', { cache: 'no-store' })
+    const response = await fetch('/api/graph', { cache: 'no-store', headers: graphHeaders() })
     const payload = await response.json()
     const nextGraph = graphPayloadFromResponse(payload)
     if (!nextGraph) throw new Error('empty graph payload')
@@ -1761,15 +1888,13 @@ async function loadGraph(options: LoadGraphOptions = {}) {
     refreshInitialOntologySample()
     ontologyGraphPositions.value = {}
     faultGraphPositions.value = {}
-    zoomGraphPositions.value = {}
-    ontologyMapPositions.value = {}
     if (resetViewState) {
+      showCustomOntologyStructure.value = false
       selectedOntologyNodeId.value = ''
       selectedOntologyTreeId.value = ONTOLOGY_TEMPLATE_TREE_ROOT_ID
+      graphNodeSearchScopeId.value = ''
       isInitialOntologySampleMode.value = false
     }
-    syncGraphBoardCenter()
-    syncOntologyMapBoardCenter()
     syncOntologyExpandedState()
     syncFaultExpandedState()
     return true
@@ -1782,6 +1907,7 @@ async function loadGraph(options: LoadGraphOptions = {}) {
 }
 
 function ensureGraphLoadedForOntology() {
+  if (!selectedKnowledgeGraph.value || selectedKnowledgeGraph.value.available === false) return
   if (activeView.value !== 'ontology' || graph.value || isLoading.value) return
   void loadGraph({ resetViewState: false })
 }
@@ -1793,34 +1919,38 @@ async function refreshQueryResultAfterGraphChange() {
     const response = await fetch('/api/query', {
       method: 'POST',
       cache: 'no-store',
-      headers: { 'Content-Type': 'application/json' },
+      headers: graphHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ text }),
     })
     const payload = await response.json()
     if (!response.ok) return
-    queryResult.value = payload.result as QueryResult
-    currentQuery.value = text
-    selectedFaultNodeId.value = queryResult.value.nodeId || selectedFaultNodeId.value
-    faultGraphPositions.value = {}
-    zoomGraphPositions.value = {}
-    await nextTick()
-    selectedFaultTreeId.value = faultTreeIdByNodeId.value.get(selectedFaultNodeId.value) ?? faultTree.value?.id ?? ''
-    syncFaultExpandedState(selectedFaultNodeId.value)
+    await applyFaultQueryResult(payload.result as QueryResult, text)
   } catch {
     // 查询刷新失败时保留图谱更新结果，避免阻断节点操作。
   }
 }
 
 function openAddNodeForm() {
-  nodeOperationError.value = ''
+  cancelNodeOperation()
+  const focus = selectedGraphNode.value
+  const tree = selectedOntologyTree.value
+  const preferredId = focus?.graphOntologyId || tree?.graphOntologyId
+  const ontology = graphOntologies.value.find((item) => item.id === preferredId)
+    ?? graphOntologies.value.find((item) => item.name === FAULT_ONTOLOGY_NAME)
+    ?? graphOntologies.value[0]
+  const preferredTypeId = focus?.graphNodeTypeId || tree?.graphNodeTypeId
+  const nodeType = ontology?.nodeTypes.find((item) => item.id === preferredTypeId || item.id === tree?.ontologyNodeId)
+
   nodeOperationMode.value = 'add'
-  nodeFormType.value = '属性值'
+  nodeFormOntologyId.value = ontology?.id ?? ''
+  nodeFormTypeId.value = nodeType?.id ?? ontology?.nodeTypes[0]?.id ?? ''
   nodeFormName.value = ''
-  nodeFormRelationType.value = '发生阶段'
-  const selected = selectedGraphNode.value
-  nodeFormParentId.value = selected?.level === '单机级故障模式'
-    ? selected.id
-    : addParentOptions.value[0]?.id ?? ''
+  nodeFormLinks.value = []
+}
+
+function changeNodeFormOntology() {
+  nodeFormTypeId.value = nodeFormOntology.value?.nodeTypes[0]?.id ?? ''
+  nodeFormLinks.value = []
 }
 
 function handleAddClick(event?: Event) {
@@ -1829,38 +1959,54 @@ function handleAddClick(event?: Event) {
   openAddNodeForm()
 }
 
-function openEditNodeForm() {
+async function openEditNodeForm() {
   const selected = selectedGraphNode.value
-  if (!selected) return
-  nodeOperationError.value = ''
+  if (!selected || isNodeSaving.value) return
+  cancelNodeOperation()
   nodeOperationMode.value = 'edit'
+  nodeFormEditId.value = selected.id
   nodeFormName.value = selected.name
+  const request = new AbortController()
+  nodeFormDetailsRequest = request
+  try {
+    const response = await fetch(`/api/graph/nodes/${encodeURIComponent(selected.id)}`, {
+      cache: 'no-store', headers: graphHeaders(), signal: request.signal,
+    })
+    const payload = await response.json()
+    if (request.signal.aborted) return
+    if (!response.ok || !Array.isArray(payload.result?.attributes)) {
+      nodeOperationError.value = payload.message ?? '读取节点属性失败。'
+      return
+    }
+    nodeFormName.value = payload.result.name ?? selected.name
+    nodeFormAttributes.value = (payload.result.attributes as NodeAttributeField[]).map((field) => {
+      const value = field.value == null ? '' : String(field.value)
+      return { ...field, value, initialValue: value }
+    })
+    nodeFormEditReady.value = true
+  } catch {
+    if (!request.signal.aborted) nodeOperationError.value = '读取节点属性失败，请检查后端服务。'
+  } finally {
+    if (nodeFormDetailsRequest === request) nodeFormDetailsRequest = null
+  }
 }
 
 function handleEditClick(event?: Event) {
   event?.preventDefault()
   event?.stopPropagation()
-  openEditNodeForm()
+  void openEditNodeForm()
 }
 
 function cancelNodeOperation() {
+  nodeFormDetailsRequest?.abort()
+  nodeFormDetailsRequest = null
   nodeOperationMode.value = 'none'
   nodeOperationError.value = ''
   nodeFormName.value = ''
+  nodeFormEditId.value = ''
+  nodeFormEditReady.value = false
+  nodeFormAttributes.value = []
 }
-
-watch(nodeFormType, () => {
-  const selected = selectedGraphNode.value
-  if (nodeFormType.value === '属性值' && selected?.level === '单机级故障模式') {
-    nodeFormParentId.value = selected.id
-    return
-  }
-  if (nodeFormType.value === '故障现象' && isFailureModeNode(selected)) {
-    nodeFormParentId.value = selected!.id
-    return
-  }
-  nodeFormParentId.value = addParentOptions.value[0]?.id ?? ''
-})
 
 async function submitNodeOperation() {
   nodeOperationError.value = ''
@@ -1870,23 +2016,32 @@ async function submitNodeOperation() {
     return
   }
 
+  if (isNodeSaving.value || !canSaveNodeForm.value) return
   isNodeSaving.value = true
   try {
     const selected = selectedGraphNode.value
     const isEdit = nodeOperationMode.value === 'edit'
-    const url = isEdit && selected ? `/api/graph/nodes/${encodeURIComponent(selected.id)}` : '/api/graph/nodes'
+    const url = isEdit ? `/api/graph/nodes/${encodeURIComponent(nodeFormEditId.value)}` : '/api/graph/nodes'
     const body = isEdit
-      ? { name }
-      : {
-          type: nodeFormType.value,
+      ? {
           name,
-          parentId: nodeFormParentId.value,
-          relationType: nodeFormType.value === '属性值' ? nodeFormRelationType.value : '有',
+          attributes: Object.fromEntries(nodeFormAttributes.value.filter((field) => field.value !== field.initialValue)
+            .map((field) => [field.name, field.value.trim() ? field.value : null])),
+        }
+      : {
+          name,
+          ontologyId: nodeFormOntologyId.value,
+          ontologyVersion: nodeFormOntology.value?.version ?? null,
+          nodeTypeId: nodeFormTypeId.value,
+          relations: nodeFormLinks.value.map((link) => {
+            const option = nodeFormRelationByKey.value.get(link.optionKey)!
+            return { relationId: option.relationId, direction: option.direction, nodeId: link.nodeId }
+          }),
         }
     const response = await fetch(url, {
       method: isEdit ? 'PATCH' : 'POST',
       cache: 'no-store',
-      headers: { 'Content-Type': 'application/json' },
+      headers: graphHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
     })
     const payload = await response.json()
@@ -1900,8 +2055,9 @@ async function submitNodeOperation() {
       nodeOperationError.value = '后端未返回刷新后的图谱数据。'
       return
     }
+    if (!isEdit) graphNodeSearch.value = ''
     applyGraphPayload(nextGraph, result.nodeId || selected?.id || '')
-    nodeOperationMode.value = 'none'
+    cancelNodeOperation()
     await refreshQueryResultAfterGraphChange()
   } catch {
     nodeOperationError.value = '节点操作失败，请检查后端服务。'
@@ -1912,14 +2068,14 @@ async function submitNodeOperation() {
 
 async function deleteSelectedNode() {
   const selected = selectedGraphNode.value
-  if (!selected || !canDeleteSelectedNode.value) return
-  const confirmed = window.confirm(`确认删除节点“${selected.name}”？`)
+  if (!selected || isNodeSaving.value) return
+  const confirmed = window.confirm(`确认删除节点“${selected.name}”及其所有直接关联关系？`)
   if (!confirmed) return
 
-  nodeOperationError.value = ''
+  cancelNodeOperation()
   isNodeSaving.value = true
   try {
-    const response = await fetch(`/api/graph/nodes/${encodeURIComponent(selected.id)}`, { method: 'DELETE', cache: 'no-store' })
+    const response = await fetch(`/api/graph/nodes/${encodeURIComponent(selected.id)}`, { method: 'DELETE', cache: 'no-store', headers: graphHeaders() })
     const payload = await response.json()
     if (!response.ok || payload.success === false) {
       nodeOperationError.value = payload.message ?? '节点删除失败。'
@@ -1931,9 +2087,12 @@ async function deleteSelectedNode() {
       nodeOperationError.value = '后端未返回刷新后的图谱数据。'
       return
     }
-    applyGraphPayload(nextGraph)
     selectedOntologyNodeId.value = ''
     selectedFaultNodeId.value = ''
+    if (selectedOntologyTree.value?.nodeId === selected.id) {
+      selectedOntologyTreeId.value = graphNodeSearchScopeId.value || ONTOLOGY_TEMPLATE_TREE_ROOT_ID
+    }
+    applyGraphPayload(nextGraph)
     await refreshQueryResultAfterGraphChange()
   } catch {
     nodeOperationError.value = '节点删除失败，请检查后端服务。'
@@ -1954,6 +2113,7 @@ function routeQueryText() {
 }
 
 async function applyRouteQuery() {
+  if (!selectedKnowledgeGraph.value || selectedKnowledgeGraph.value.available === false) return
   const text = routeQueryText()
   if (!text) return
   if (text === lastAutoQuery.value && queryResult.value) return
@@ -1966,41 +2126,57 @@ async function applyRouteQuery() {
 }
 
 async function runQuery() {
+  if (!selectedKnowledgeGraph.value || selectedKnowledgeGraph.value.available === false) return
+  if (isQuerying.value || dialogIsLoading.value || isLoading.value || graphCatalogLoading.value) return
   const text = query.value.trim()
   queryError.value = ''
+
   if (!text) {
     queryError.value = '请输入故障现象'
     return
   }
 
-  isQuerying.value = true
+  dialogQueryText.value = text
+  dialogQueryResults.value = []
+  dialogIsLoading.value = true
+  showQueryDialog.value = true
+
   try {
+    // Keep the same instance in the exact-name results even with many homonyms.
+    const focus = selectedFaultNode.value
+    const preferredNodeId = focus?.name.trim().toLowerCase() === text.toLowerCase() ? focus.id : undefined
     const response = await fetch('/api/query', {
       method: 'POST',
       cache: 'no-store',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text }),
+      headers: graphHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ text, preferredNodeId }),
     })
     const payload = await response.json()
-    if (!response.ok) {
-      queryError.value = payload.message ?? '查询失败，请稍后重试'
-      return
-    }
-    queryResult.value = payload.result as QueryResult
-    currentQuery.value = text
-    activeView.value = 'fault'
-    selectedFaultNodeId.value = queryResult.value.nodeId || selectedFaultNodeId.value
-    faultGraphPositions.value = {}
-    zoomGraphPositions.value = {}
-    await nextTick()
-    selectedFaultTreeId.value = faultTreeIdByNodeId.value.get(selectedFaultNodeId.value) ?? faultTree.value?.id ?? ''
-    syncFaultExpandedState(selectedFaultNodeId.value)
-    syncGraphBoardCenter()
-  } catch {
-    queryError.value = '查询失败，请检查 Flask 服务是否正常'
+    if (!response.ok) throw new Error(payload.message ?? '查询失败，请稍后重试')
+
+    dialogQueryResults.value = (payload.result as QueryResult)?.topMatches ?? []
+    if (!dialogQueryResults.value.length) throw new Error('未找到匹配的故障节点')
+  } catch (error) {
+    queryError.value = error instanceof Error ? error.message : '查询失败，请检查后端服务'
+    showQueryDialog.value = false
   } finally {
-    isQuerying.value = false
+    dialogIsLoading.value = false
   }
+}
+
+function selectDialogResult(match: QueryTopMatch) {
+  showQueryDialog.value = false
+  void selectTopMatch(match, dialogQueryText.value, dialogQueryResults.value)
+}
+
+async function applyFaultQueryResult(result: QueryResult, text: string) {
+  queryResult.value = result
+  currentQuery.value = text
+  selectedFaultNodeId.value = result.nodeId
+  faultGraphPositions.value = {}
+  await nextTick()
+  selectedFaultTreeId.value = faultTreeIdByNodeId.value.get(result.nodeId) ?? ''
+  syncFaultExpandedState(result.nodeId)
 }
 
 function switchView(nextView: AppView) {
@@ -2011,13 +2187,16 @@ function switchView(nextView: AppView) {
   } else {
     syncFaultExpandedState()
   }
-  syncGraphBoardCenter()
-  if (nextView === 'ontology') syncOntologyMapBoardCenter()
 }
 
 function selectNode(nodeId: string) {
   if (isOntologyView.value) {
-    if (builderOntologyNodeMap.has(nodeId)) {
+    if (customSchemaGraph.value) {
+      const treeNode = ontologyTreeNodeMap.value.get(nodeId)
+      if (treeNode?.graphNodeTypeId) selectOntologyTreeNode(treeNode)
+      return
+    }
+    if (!isCustomGraphView.value && builderOntologyNodeMap.has(nodeId)) {
       const label = builderOntologyNodeMap.get(nodeId)?.name ?? ''
       const treeId = ontologyMapTreeIdByLabel.value.get(nodeId) ?? ontologyMapTreeIdByLabel.value.get(label)
       const treeNode = treeId ? ontologyTreeNodeMap.value.get(treeId) : null
@@ -2026,6 +2205,7 @@ function selectNode(nodeId: string) {
     }
 
     isInitialOntologySampleMode.value = false
+    showCustomOntologyStructure.value = false
     selectedOntologyNodeId.value = nodeId
     selectedOntologyTreeId.value = ontologyTreeIdByNodeId.value.get(nodeId) ?? selectedOntologyTreeId.value
     syncOntologyExpandedState(nodeId)
@@ -2034,70 +2214,53 @@ function selectNode(nodeId: string) {
   }
 }
 
-async function focusFaultNode(nodeId: string, errorLabel = '节点聚焦失败') {
-  if (!nodeId || isQuerying.value) return
+async function focusFaultNode(
+  nodeId: string,
+  errorLabel = '节点聚焦失败',
+  text = currentQuery.value || query.value.trim(),
+  candidates = topMatches.value,
+) {
+  if (!nodeId || isQuerying.value || dialogIsLoading.value || isLoading.value) return
 
-  const previousNodeId = selectedFaultNodeId.value
-  const previousTreeId = selectedFaultTreeId.value
   activeView.value = 'fault'
-  selectedFaultNodeId.value = nodeId
-  selectedFaultTreeId.value = faultTreeIdByNodeId.value.get(nodeId) ?? selectedFaultTreeId.value
-  syncFaultExpandedState(nodeId)
-
-  const text = currentQuery.value || query.value.trim()
-  const previousTopMatches = queryResult.value?.topMatches ?? []
   queryError.value = ''
   isQuerying.value = true
   try {
     const response = await fetch('/api/query/node', {
       method: 'POST',
       cache: 'no-store',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text,
-        nodeId,
-        topMatches: previousTopMatches.length ? previousTopMatches : topMatches.value,
-      }),
+      headers: graphHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ text, nodeId, topMatches: candidates }),
     })
     const payload = await response.json()
-    if (!response.ok) {
-      selectedFaultNodeId.value = previousNodeId
-      selectedFaultTreeId.value = previousTreeId
-      queryError.value = payload.message ?? `${errorLabel}，请重新查询`
-      return
-    }
+    if (!response.ok) throw new Error(payload.message ?? '请重新查询')
 
-    const nextResult = payload.result as QueryResult
-    queryResult.value = {
-      ...nextResult,
-      topMatches: previousTopMatches.length ? previousTopMatches : nextResult.topMatches,
+    const result = payload.result as QueryResult | undefined
+    if (result?.nodeId !== nodeId || !result.subgraph?.nodes.some((node) => node.id === nodeId)) {
+      throw new Error('返回的图谱缺少所选候选节点，请重新查询')
     }
-    if (text) currentQuery.value = text
-    selectedFaultNodeId.value = nextResult.nodeId || nodeId
-    faultGraphPositions.value = {}
-    zoomGraphPositions.value = {}
-    await nextTick()
-    selectedFaultTreeId.value = faultTreeIdByNodeId.value.get(selectedFaultNodeId.value) ?? faultTree.value?.id ?? ''
-    syncFaultExpandedState(selectedFaultNodeId.value)
-    syncGraphBoardCenter()
-  } catch {
-    selectedFaultNodeId.value = previousNodeId
-    selectedFaultTreeId.value = previousTreeId
-    queryError.value = `${errorLabel}，请检查 Flask 服务是否正常`
+    await applyFaultQueryResult({ ...result, topMatches: candidates.length ? candidates : result.topMatches }, text)
+  } catch (error) {
+    queryError.value = error instanceof Error ? errorLabel + '：' + error.message : errorLabel
   } finally {
     isQuerying.value = false
   }
 }
 
-async function selectTopMatch(match: QueryTopMatch) {
-  await focusFaultNode(match.id, '候选结果切换失败')
+async function selectTopMatch(match: QueryTopMatch, text = currentQuery.value, candidates = topMatches.value) {
+  await focusFaultNode(match.id, '候选结果切换失败', text, candidates)
+  if (!queryError.value && selectedFaultNodeId.value === match.id) query.value = match.name
 }
 
 function selectOntologyTreeNode(treeNode: TreeNode) {
   isInitialOntologySampleMode.value = false
   selectedOntologyTreeId.value = treeNode.id
+  showCustomOntologyStructure.value = canShowCustomSchema(treeNode)
+  if (!treeNode.nodeId) {
+    graphNodeSearchScopeId.value = treeNode.id === ONTOLOGY_TEMPLATE_TREE_ROOT_ID ? '' : treeNode.id
+  }
 
-  if (isOntologyTemplateTreeNode(treeNode)) {
+  if (isOntologyTemplateTreeNode(treeNode) || showCustomOntologyStructure.value) {
     selectedOntologyNodeId.value = ''
     syncOntologyExpandedState('')
     return
@@ -2119,12 +2282,8 @@ function selectOntologyTreeNode(treeNode: TreeNode) {
   syncOntologyExpandedState('')
 }
 
-function selectOntologyMapNode(typeKey: string) {
-  const treeId = ontologyMapTreeIdByLabel.value.get(typeKey)
-  if (!treeId) return
-
-  const treeNode = ontologyTreeNodeMap.value.get(treeId)
-  if (treeNode) selectOntologyTreeNode(treeNode)
+function toggleCustomSchema() {
+  showCustomOntologyStructure.value = !showCustomOntologyStructure.value
 }
 
 function selectFaultTreeNode(treeNode: TreeNode) {
@@ -2139,7 +2298,7 @@ function topMatchTitle(match: QueryTopMatch) {
     `节点：${match.name}`,
     `类型：${match.level}`,
     match.owner ? `对象：${match.owner}` : '',
-    `匹配度：${match.confidence}%`,
+    '匹配度 ' + match.confidence + '%',
     match.matchedKeywords.length ? `命中词：${match.matchedKeywords.join(' / ')}` : '',
   ]
   return parts.filter(Boolean).join('\n')
@@ -2159,254 +2318,16 @@ function toggleExpanded(nodeId: string) {
 }
 
 function openGraphZoom() {
-  zoomGraphPositions.value = { ...currentPageGraphPositions.value }
+  if (isGraphZoomOpen.value || !pageRenderNodes.value.length) return
   isGraphZoomOpen.value = true
-  syncGraphBoardCenter()
+  void nextTick(() => zoomDialogRef.value?.showModal())
 }
 
-function closeGraphZoom() {
-  isGraphZoomOpen.value = false
-}
-
-function createZoomScrollSync(
-  board: HTMLElement | null,
-  previousScale: number,
-  nextScale: number,
-  anchor?: { x: number; y: number },
-) {
-  if (!board) return null
-  const anchorX = anchor?.x ?? board.clientWidth / 2
-  const anchorY = anchor?.y ?? board.clientHeight / 2
-  const boardRect = board.getBoundingClientRect()
-  const svg = board.querySelector('svg')
-  const svgRect = svg?.getBoundingClientRect()
-  const clientX = boardRect.left + anchorX
-  const clientY = boardRect.top + anchorY
-  const ratioX = svgRect?.width
-    ? Math.min(Math.max((clientX - svgRect.left) / svgRect.width, 0), 1)
-    : (board.scrollLeft + anchorX) / Math.max(board.scrollWidth, 1)
-  const ratioY = svgRect?.height
-    ? Math.min(Math.max((clientY - svgRect.top) / svgRect.height, 0), 1)
-    : (board.scrollTop + anchorY) / Math.max(board.scrollHeight, 1)
-
-  return () => {
-    const nextSvgRect = svg?.getBoundingClientRect()
-    if (nextSvgRect) {
-      const nextClientX = nextSvgRect.left + nextSvgRect.width * ratioX
-      const nextClientY = nextSvgRect.top + nextSvgRect.height * ratioY
-      board.scrollLeft = Math.max(board.scrollLeft + nextClientX - clientX, 0)
-      board.scrollTop = Math.max(board.scrollTop + nextClientY - clientY, 0)
-      return
-    }
-
-    board.scrollLeft = Math.max((board.scrollLeft + anchorX) * nextScale / previousScale - anchorX, 0)
-    board.scrollTop = Math.max((board.scrollTop + anchorY) * nextScale / previousScale - anchorY, 0)
-  }
-}
-
-function graphZoomBoards(focusBoard?: HTMLElement | null) {
-  if (focusBoard) return [focusBoard]
-  return [graphBoardRef.value, zoomBoardRef.value].filter((board): board is HTMLElement => Boolean(board))
-}
-
-function setGraphZoom(nextScale: number, anchor?: { board?: HTMLElement | null; x: number; y: number }) {
-  if (!Number.isFinite(nextScale) || nextScale <= 0) return
-  const previousScale = graphZoomScale.value
-  const nextZoomScale = Math.min(GRAPH_MAX_ZOOM, Number(nextScale.toFixed(3)))
-  if (Math.abs(nextZoomScale - previousScale) < 0.001) return
-
-  const scrollSyncs = graphZoomBoards(anchor?.board).map((board) => createZoomScrollSync(
-    board,
-    previousScale,
-    nextZoomScale,
-    anchor?.board === board ? { x: anchor.x, y: anchor.y } : undefined,
-  ))
-
-  graphZoomScale.value = nextZoomScale
-  void nextTick(() => {
-    for (const sync of scrollSyncs) sync?.()
-  })
-}
-
-function zoomGraph(direction: 1 | -1) {
-  const factor = 1 + GRAPH_ZOOM_STEP
-  setGraphZoom(direction > 0 ? graphZoomScale.value * factor : graphZoomScale.value / factor)
-}
-
-function resetGraphZoom() {
-  setGraphZoom(1)
-}
-
-function handleGraphWheel(event: WheelEvent) {
-  event.preventDefault()
-  const board = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
-  const rect = board?.getBoundingClientRect()
-  const factor = 1 + GRAPH_ZOOM_STEP
-  const nextScale = event.deltaY < 0 ? graphZoomScale.value * factor : graphZoomScale.value / factor
-  setGraphZoom(nextScale, rect && board
-    ? { board, x: event.clientX - rect.left, y: event.clientY - rect.top }
-    : undefined)
-}
-
-function setOntologyMapZoom(nextScale: number, anchor?: { board?: HTMLElement | null; x: number; y: number }) {
-  if (!Number.isFinite(nextScale) || nextScale <= 0) return
-  const previousScale = ontologyMapZoomScale.value
-  const nextZoomScale = Math.min(ONTOLOGY_MAP_MAX_ZOOM, Number(nextScale.toFixed(3)))
-  if (Math.abs(nextZoomScale - previousScale) < 0.001) return
-
-  const board = anchor?.board ?? ontologyMapBoardRef.value
-  const anchorPoint = anchor && anchor.board === board ? { x: anchor.x, y: anchor.y } : undefined
-  const scrollSync = createZoomScrollSync(board, previousScale, nextZoomScale, anchorPoint)
-
-  ontologyMapZoomScale.value = nextZoomScale
-  void nextTick(() => scrollSync?.())
-}
-
-function zoomOntologyMap(direction: 1 | -1) {
-  const factor = 1 + ONTOLOGY_MAP_ZOOM_STEP
-  setOntologyMapZoom(direction > 0 ? ontologyMapZoomScale.value * factor : ontologyMapZoomScale.value / factor)
-}
-
-function resetOntologyMapZoom() {
-  setOntologyMapZoom(1)
-}
-
-function handleOntologyMapWheel(event: WheelEvent) {
-  event.preventDefault()
-  const board = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
-  const rect = board?.getBoundingClientRect()
-  const factor = 1 + ONTOLOGY_MAP_ZOOM_STEP
-  const nextScale = event.deltaY < 0 ? ontologyMapZoomScale.value * factor : ontologyMapZoomScale.value / factor
-  setOntologyMapZoom(nextScale, rect && board
-    ? { board, x: event.clientX - rect.left, y: event.clientY - rect.top }
-    : undefined)
-}
-
-function centerScrollableBoard(board: HTMLElement | null) {
-  if (!board) return
-  board.scrollLeft = Math.max((board.scrollWidth - board.clientWidth) / 2, 0)
-  board.scrollTop = Math.max((board.scrollHeight - board.clientHeight) / 2, 0)
-}
-
-function syncGraphBoardCenter() {
-  void nextTick(() => {
-    centerScrollableBoard(graphBoardRef.value)
-    centerScrollableBoard(zoomBoardRef.value)
-  })
-}
-
-function syncOntologyMapBoardCenter() {
-  void nextTick(() => {
-    centerScrollableBoard(ontologyMapBoardRef.value)
-  })
-}
-
-function getSvgScale(target: EventTarget | null, viewWidth: number, viewHeight: number) {
-  if (!(target instanceof SVGElement)) return null
-  const svg = target.closest('svg')
-  if (!(svg instanceof SVGSVGElement)) return null
-
-  const rect = svg.getBoundingClientRect()
-  return {
-    scaleX: viewWidth / (rect.width || viewWidth),
-    scaleY: viewHeight / (rect.height || viewHeight),
-  }
-}
-
-function clampGraphPoint(point: NodePoint, radius: number, canvasWidth = GRAPH_WIDTH): NodePoint {
-  const padding = radius + 48
-  return {
-    x: Math.min(Math.max(point.x, padding), canvasWidth - padding),
-    y: Math.max(point.y, padding),
-  }
-}
-
-function clampOntologyMapPoint(point: NodePoint, radius: number): NodePoint {
-  return {
-    x: Math.min(Math.max(point.x, radius + 16), ONTOLOGY_MAP_WIDTH - radius - 16),
-    y: Math.min(Math.max(point.y, radius + 16), ONTOLOGY_MAP_HEIGHT - radius - 16),
-  }
-}
-
-function startGraphDrag(event: PointerEvent, nodeId: string, target: 'ontologyPage' | 'faultPage' | 'zoom') {
-  if (event.button !== 2) return
-
-  const map = target === 'zoom' ? zoomRenderNodeMap.value : pageRenderNodeMap.value
-  const canvasHeight = target === 'zoom' ? zoomGraphCanvasHeight.value : pageGraphCanvasHeight.value
-  const canvasWidth = target === 'zoom' ? zoomGraphCanvasWidth.value : pageGraphCanvasWidth.value
-  const node = map.get(nodeId)
-  const scale = getSvgScale(event.currentTarget, canvasWidth, canvasHeight)
-  if (!node || !scale) return
-
-  dragState.value = {
-    kind: 'graph',
-    target,
-    id: nodeId,
-    startClientX: event.clientX,
-    startClientY: event.clientY,
-    originX: node.x,
-    originY: node.y,
-    radius: node.r,
-    canvasWidth,
-    scaleX: scale.scaleX,
-    scaleY: scale.scaleY,
-  }
-  event.preventDefault()
-}
-
-function startOntologyMapDrag(event: PointerEvent, key: string) {
-  if (event.button !== 2) return
-
-  const node = ontologyMapNodeMap.value.get(key)
-  const scale = getSvgScale(event.currentTarget, ONTOLOGY_MAP_WIDTH, ONTOLOGY_MAP_HEIGHT)
-  if (!node || !scale) return
-
-  dragState.value = {
-    kind: 'ontology',
-    key,
-    startClientX: event.clientX,
-    startClientY: event.clientY,
-    originX: node.x,
-    originY: node.y,
-    radius: node.r,
-    scaleX: scale.scaleX,
-    scaleY: scale.scaleY,
-  }
-  event.preventDefault()
-}
-
-function handlePointerMove(event: PointerEvent) {
-  const active = dragState.value
-  if (!active) return
-
-  const nextPoint = {
-    x: active.originX + (event.clientX - active.startClientX) * active.scaleX,
-    y: active.originY + (event.clientY - active.startClientY) * active.scaleY,
-  }
-
-  if (active.kind === 'graph') {
-    setGraphNodePosition(active.target, active.id, clampGraphPoint(nextPoint, active.radius, active.canvasWidth))
-    return
-  }
-
-  ontologyMapPositions.value = {
-    ...ontologyMapPositions.value,
-    [active.key]: clampOntologyMapPoint(nextPoint, active.radius),
-  }
-}
-
-function stopDrag() {
-  if (!dragState.value) return
-  dragState.value = null
-}
-
-function suppressGraphAreaContextMenu(event: MouseEvent) {
-  const target = event.target
-  if (!(target instanceof Element)) return
-  if (target.closest('.graph-board, .zoom-board, .ontology-map-board')) {
-    event.preventDefault()
-  }
-}
+// Reframe a new result or layout, never a manual node move.
+watch(layoutNodes, () => {
+  pageCanvas.value?.centerGraph(true, 1)
+  zoomCanvas.value?.centerGraph(true)
+}, { flush: 'post' })
 
 function syncViewportScale() {
   const host = props.embedded ? viewportRef.value : null
@@ -2420,11 +2341,8 @@ function syncViewportScale() {
 onMounted(async () => {
   syncViewportScale()
   window.addEventListener('resize', syncViewportScale)
-  window.addEventListener('pointermove', handlePointerMove)
-  window.addEventListener('pointerup', stopDrag)
-  window.addEventListener('pointercancel', stopDrag)
-  window.addEventListener('contextmenu', suppressGraphAreaContextMenu)
   syncOntologyExpandedState()
+  await loadGraphCatalog()
   await applyRouteQuery()
   ensureGraphLoadedForOntology()
 })
@@ -2433,12 +2351,17 @@ watch(() => route.fullPath, () => {
   void applyRouteQuery()
 })
 
+watch(() => selectedGraphNode.value?.id, (id) => {
+  if (nodeOperationMode.value === 'edit' && id !== nodeFormEditId.value && !isNodeSaving.value) cancelNodeOperation()
+})
+
+watch([normalizedGraphNodeSearch, isGraphNodeFuzzySearch, graphNodeSearchScopeId], () => {
+  ontologyGraphPositions.value = {}
+})
+
 onBeforeUnmount(() => {
+  nodeFormDetailsRequest?.abort()
   window.removeEventListener('resize', syncViewportScale)
-  window.removeEventListener('pointermove', handlePointerMove)
-  window.removeEventListener('pointerup', stopDrag)
-  window.removeEventListener('pointercancel', stopDrag)
-  window.removeEventListener('contextmenu', suppressGraphAreaContextMenu)
 })
 
 const TreeBranch: ReturnType<typeof defineComponent> = defineComponent({
@@ -2570,7 +2493,33 @@ const TreeBranch: ReturnType<typeof defineComponent> = defineComponent({
           </aside>
 
           <main :class="['main', isOntologyView ? 'main--ontology' : 'main--fault']">
-            <template v-if="isOntologyView">
+            <section class="graph-switcher" aria-label="当前知识图谱选择">
+              <div>
+                <div class="eyebrow">当前图谱</div>
+                <strong>{{ selectedKnowledgeGraph?.name || (graphCatalogLoading ? '正在读取图谱列表' : '暂无可用图谱') }}
+                  <span v-if="graph?.version?.versionLabel" class="graph-version">{{ graph.version.versionLabel }}</span>
+                </strong>
+              </div>
+              <label v-if="knowledgeGraphs.length">
+                <span>选择图谱</span>
+                <select :value="selectedGraphDatabase" :disabled="graphCatalogLoading || isLoading || isQuerying || dialogIsLoading || isNodeSaving || !knowledgeGraphs.length" @change="changeKnowledgeGraph">
+                  <option v-for="item in knowledgeGraphs" :key="item.database" :value="item.database" :disabled="item.available === false">
+                    {{ item.name }}{{ item.available === false ? '（不可用）' : '' }}
+                  </option>
+                </select>
+              </label>
+              <p v-if="graphCatalogError" class="graph-switcher__error">{{ graphCatalogError }}</p>
+            </section>
+            <section v-if="!selectedKnowledgeGraph || selectedKnowledgeGraph.available === false" class="card empty-graph-state">
+              <span v-if="graphCatalogLoading">正在读取图谱列表…</span>
+              <span v-else-if="graphCatalogError || selectedKnowledgeGraph">图谱暂不可用，请刷新页面或选择其他图谱。</span>
+              <template v-else>
+                <strong>还没有创建图谱</strong>
+                <RouterLink v-if="canEditGraph" to="/knowledge-extraction">前往图谱构建</RouterLink>
+                <span v-else>请联系管理员创建图谱。</span>
+              </template>
+            </section>
+            <template v-else-if="isOntologyView">
               <section class="view-grid view-grid--ontology">
                 <section class="card tree-card">
                   <div class="tree-card-head">
@@ -2587,104 +2536,133 @@ const TreeBranch: ReturnType<typeof defineComponent> = defineComponent({
                 <section class="card graph-panel graph-panel--ontology">
                   <div class="panel-head">
                     <div>
-                      <div class="eyebrow">{{ activeViewMeta.graphTitle }}</div>
+                      <div class="eyebrow">{{ customSchemaGraph ? '本体结构' : activeViewMeta.graphTitle }}</div>
+                      <p id="graph-node-search-scope" class="graph-node-search-scope" aria-live="polite">
+                        搜索范围 · {{ graphNodeSearchScope?.label ?? '全部节点' }}
+                      </p>
                     </div>
                     <div class="panel-actions">
-                      <div v-if="canEditGraph" class="node-actions">
-                        <button type="button" class="node-action" :disabled="isNodeSaving || !graph" @pointerdown.stop @click.prevent.stop="handleAddClick">新增</button>
-                        <button type="button" class="node-action" :disabled="isNodeSaving || !canModifySelectedNode" @pointerdown.stop @click.prevent.stop="handleEditClick">修改</button>
-                        <button type="button" class="node-action danger" :disabled="isNodeSaving || !canDeleteSelectedNode" @pointerdown.stop @click.stop="deleteSelectedNode">删除</button>
+                      <div class="panel-primary-actions">
+                        <div class="graph-node-search">
+                          <span class="graph-node-search-icon" aria-hidden="true">⌕</span>
+                          <input v-model="graphNodeSearch" type="search" placeholder="按节点名称搜索" aria-label="按节点名称搜索" aria-describedby="graph-node-search-scope">
+                          <span v-if="normalizedGraphNodeSearch" class="graph-node-search-count">{{ graphNodeSearchMatches.length }} 个</span>
+                          <button v-if="graphNodeSearch" type="button" class="graph-node-search-clear" aria-label="清空节点搜索" @click="graphNodeSearch = ''">×</button>
+                        </div>
+                        <label class="fuzzy-search-toggle" title="允许少字、错字或近似名称命中">
+                          <input v-model="isGraphNodeFuzzySearch" type="checkbox">
+                          <span class="fuzzy-search-switch" aria-hidden="true"></span>
+                          <span>模糊检索</span>
+                        </label>
+                        <div v-if="canEditGraph" class="node-actions">
+                          <button type="button" class="node-action" :disabled="isNodeSaving || !graph" @pointerdown.stop @click.prevent.stop="handleAddClick">新增</button>
+                          <button type="button" class="node-action" :disabled="isNodeSaving || !hasSelectedGraphNode" @pointerdown.stop @click.prevent.stop="handleEditClick">修改</button>
+                          <button type="button" class="node-action danger" :disabled="isNodeSaving || !hasSelectedGraphNode" @pointerdown.stop @click.stop="deleteSelectedNode">删除</button>
+                        </div>
                       </div>
                       <div class="graph-legend">
-                        <span class="graph-zoom-tools">
-                          <button type="button" class="graph-zoom-btn" @click.stop="zoomGraph(-1)">-</button>
-                          <button type="button" class="graph-zoom-value" @click.stop="resetGraphZoom">{{ graphZoomLabel }}</button>
-                          <button type="button" class="graph-zoom-btn" @click.stop="zoomGraph(1)">+</button>
-                        </span>
-                        <span><i class="legend-dot legend-dot--orange"></i>实体对象</span>
-                        <span><i class="legend-dot legend-dot--blue"></i>故障模式</span>
-                        <span><i class="legend-dot legend-dot--green"></i>属性要素</span>
-                        <span><i class="legend-dot legend-dot--bright-red"></i>功能</span>
+                        <button v-if="canToggleCustomSchema" type="button" class="node-action" @click="toggleCustomSchema">{{ customSchemaGraph ? '查看图谱实例' : '查看本体结构' }}</button>
+                        <GraphZoomControls :canvas="pageCanvas" />
                         <span><i class="legend-ring"></i>当前焦点</span>
+                        <button
+                          type="button"
+                          class="primary graph-fullscreen"
+                          aria-haspopup="dialog"
+                          :disabled="!pageRenderNodes.length"
+                          @click="openGraphZoom"
+                        >全屏查看图谱</button>
                       </div>
                     </div>
                   </div>
 
+                  <p v-if="nodeOperationMode === 'none' && nodeOperationError" class="node-operation-error" role="alert">{{ nodeOperationError }}</p>
                   <form v-if="canEditGraph && nodeOperationMode !== 'none'" class="node-form node-form--floating" @submit.prevent="submitNodeOperation" @pointerdown.stop @click.stop>
                     <template v-if="nodeOperationMode === 'add'">
-                      <label>
-                        类型
-                        <select v-model="nodeFormType">
-                          <option value="属性值">属性值</option>
-                          <option value="故障现象">故障现象</option>
+                      <p v-if="!graphOntologies.length" class="node-form-hint">请先在本体构建中保存一个包含节点类型的本体。</p>
+                      <label v-if="graphOntologies.length > 1">
+                        本体
+                        <select v-model="nodeFormOntologyId" :disabled="isNodeSaving" @change="changeNodeFormOntology">
+                          <option v-for="ontology in graphOntologies" :key="ontology.id" :value="ontology.id">
+                            {{ ontology.name }}{{ ontology.version === null ? '' : ' · V' + ontology.version }}
+                          </option>
                         </select>
                       </label>
-                      <label>
-                        所属节点
-                        <select v-model="nodeFormParentId">
-                          <option v-for="node in addParentOptions" :key="node.id" :value="node.id">{{ node.name }}（{{ node.level }}）</option>
-                        </select>
-                      </label>
-                      <label v-if="nodeFormType === '属性值'">
-                        关系
-                        <select v-model="nodeFormRelationType">
-                          <option v-for="item in attributeRelationOptions" :key="item" :value="item">{{ item }}</option>
+                      <label v-if="nodeFormOntology">
+                        节点类型
+                        <select v-model="nodeFormTypeId" :disabled="isNodeSaving" @change="nodeFormLinks = []">
+                          <option v-for="type in nodeFormOntology.nodeTypes" :key="type.id" :value="type.id">{{ type.name }}</option>
                         </select>
                       </label>
                     </template>
                     <label>
                       名称
-                      <input v-model="nodeFormName" type="text" placeholder="请输入节点名称" />
+                      <input v-model="nodeFormName" type="text" placeholder="请输入节点名称" :disabled="isNodeSaving || (nodeOperationMode === 'edit' && !nodeFormEditReady)" />
                     </label>
+                    <p v-if="nodeOperationMode === 'edit' && !nodeFormEditReady && !nodeOperationError" class="node-form-hint" role="status">正在读取节点属性…</p>
+                    <fieldset v-if="nodeOperationMode === 'edit' && nodeFormAttributes.length" class="node-form-attributes" :disabled="isNodeSaving">
+                      <legend>本体属性</legend>
+                      <label v-for="field in nodeFormAttributes" :key="field.name">
+                        <span>{{ field.name }} · {{ field.type }}</span>
+                        <select v-if="field.kind === 'boolean'" v-model="field.value">
+                          <option value="">未设置</option>
+                          <option value="true">是</option>
+                          <option value="false">否</option>
+                        </select>
+                        <input v-else v-model="field.value" type="text" :inputmode="field.kind === 'integer' ? 'numeric' : field.kind === 'number' ? 'decimal' : 'text'" placeholder="未设置" />
+                      </label>
+                    </fieldset>
+                    <fieldset v-if="nodeOperationMode === 'add' && nodeFormOntology" class="node-form-links" :disabled="isNodeSaving">
+                      <legend>关联关系</legend>
+                      <div v-for="(link, index) in nodeFormLinks" :key="index" class="node-form-link-row">
+                        <label>
+                          关系与方向
+                          <select v-model="link.optionKey" @change="link.nodeId = ''">
+                            <option value="" disabled>请选择关系</option>
+                            <option v-for="option in nodeFormRelationOptions" :key="option.key" :value="option.key">{{ option.label }}</option>
+                          </select>
+                        </label>
+                        <label>
+                          关联节点
+                          <select v-model="link.nodeId" :disabled="!link.optionKey">
+                            <option value="" disabled>请选择已有节点</option>
+                            <option v-for="node in nodeFormRelationByKey.get(link.optionKey)?.targets" :key="node.id" :value="node.id">
+                              {{ node.name }}{{ node.owner ? ' · ' + node.owner : '' }}
+                            </option>
+                          </select>
+                        </label>
+                        <button type="button" class="node-action" @click="nodeFormLinks.splice(index, 1)">移除</button>
+                      </div>
+                      <button v-if="nodeFormRelationOptions.length" type="button" class="node-action" @click="nodeFormLinks.push({ optionKey: '', nodeId: '' })">添加关联</button>
+                      <p v-else class="node-form-hint">当前没有可关联的节点，可以先保存新节点。</p>
+                    </fieldset>
                     <div class="node-form-actions">
-                      <button type="submit" class="node-action primary-action" :disabled="isNodeSaving || (nodeOperationMode === 'add' && !nodeFormParentId)">{{ isNodeSaving ? '保存中' : '保存' }}</button>
+                      <button type="submit" class="node-action primary-action" :disabled="isNodeSaving || !canSaveNodeForm">{{ isNodeSaving ? '保存中' : '保存' }}</button>
                       <button type="button" class="node-action" :disabled="isNodeSaving" @click="cancelNodeOperation">取消</button>
                     </div>
-                    <p v-if="nodeOperationError" class="node-operation-error">{{ nodeOperationError }}</p>
+                    <p v-if="nodeOperationError" class="node-operation-error" role="alert">{{ nodeOperationError }}</p>
                   </form>
 
-                  <div ref="graphBoardRef" class="graph-board" role="button" tabindex="0" @click="openGraphZoom" @wheel="handleGraphWheel" @keydown.enter.prevent="openGraphZoom" @keydown.space.prevent="openGraphZoom" @contextmenu.prevent>
-                    <div v-if="pageRenderNodes.length" class="canvas-center-wrap">
-                      <svg :viewBox="`0 0 ${pageGraphCanvasWidth} ${pageGraphCanvasHeight}`" class="graph-svg" :style="pageGraphSvgStyle" aria-label="图谱视图">
-                        <defs>
-                          <marker id="graph-arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth">
-                            <path d="M 1 1 L 10 6 L 1 11 z" class="graph-arrow-head" />
-                          </marker>
-                          <marker id="graph-causal-arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth">
-                            <path d="M 1 1 L 10 6 L 1 11 z" class="graph-causal-arrow-head" />
-                          </marker>
-                        </defs>
-                        <g v-for="edge in pageRenderEdges" :key="`${edge.from}-${edge.to}-${edge.label}`">
-                          <path :d="edge.path" :class="['graph-edge', { 'graph-edge--causal': edge.causal }]" :marker-end="edge.causal ? 'url(#graph-causal-arrow)' : 'url(#graph-arrow)'" />
-                          <text v-if="edge.labelText" :x="edge.labelX" :y="edge.labelY" :class="['graph-edge-label', { 'graph-edge-label--causal': edge.causal }]" text-anchor="middle">
-                            {{ edge.labelText }}
-                          </text>
-                        </g>
-
-                        <g
-                          v-for="node in pageRenderNodes"
-                          :key="node.id"
-                          :class="['graph-node-wrap', { dragging: dragState?.kind === 'graph' && dragState.id === node.id }]"
-                          @pointerdown.stop="startGraphDrag($event, node.id, 'ontologyPage')"
-                          @contextmenu.prevent
-                          @click.stop="selectNode(node.id)"
-                        >
-                          <title>{{ node.name }}</title>
-                          <circle
-                            :cx="node.x"
-                            :cy="node.y"
-                            :r="node.r"
-                            :fill="node.fill"
-                            :class="['graph-node', { active: graphActiveNodeId === node.id }]"
-                          />
-                          <text :x="node.x" :y="node.y - 6" class="graph-node-text" text-anchor="middle">
-                            <tspan :x="node.x" class="graph-node-name">{{ node.shortName }}</tspan>
-                            <tspan :x="node.x" dy="18" class="graph-node-level">{{ node.level }}</tspan>
-                          </text>
-                        </g>
-                      </svg>
-                    </div>
-                    <div v-else class="empty">{{ isLoading ? '加载图谱中...' : '暂无数据' }}</div>
+                  <div
+                    class="graph-board"
+                    tabindex="0"
+                    role="group"
+                    aria-label="图谱画布，滚轮缩放，按住中键拖动画布"
+                    @keydown.enter.prevent="openGraphZoom"
+                    @keydown.space.prevent="openGraphZoom"
+                  >
+                    <GraphCanvas
+                      v-if="pageRenderNodes.length"
+                      ref="pageCanvas"
+                      :nodes="pageRenderNodes"
+                      :edges="pageRenderEdges"
+                      :active-node-id="graphActiveNodeId"
+                      :ontology="isOntologyView"
+                      :custom="isCustomGraphView"
+                      @select="selectNode"
+                      @move="setGraphNodePosition"
+                      @drag-end="graphDragPreview = undefined"
+                    />
+                    <div v-else class="empty">{{ isLoading ? '加载图谱中...' : normalizedGraphNodeSearch ? '未找到名称匹配的节点' : '暂无数据' }}</div>
                   </div>
                 </section>
               </section>
@@ -2700,16 +2678,16 @@ const TreeBranch: ReturnType<typeof defineComponent> = defineComponent({
                 </div>
 
                 <div class="query-body">
-                  <textarea class="query-input" v-model="query" placeholder="请输入故障现象，例如“液氧加注阀打不开”" @keydown.enter.prevent="runQuery" />
-                  <button class="primary query-action" :disabled="isQuerying || isLoading" @click="runQuery">
-                    {{ isQuerying ? '查询中...' : '点击查询' }}
+                  <textarea class="query-input" v-model="query" placeholder="请输入故障现象，例如“通控制气打不开”" @keydown.enter.prevent="runQuery" />
+                  <button class="primary query-action" :disabled="isQuerying || isLoading || dialogIsLoading || graphCatalogLoading" @click="runQuery">
+                    {{ isQuerying || dialogIsLoading ? '查询中...' : '点击查询' }}
                   </button>
                 </div>
                 <p v-if="graphError || queryError" class="hint">{{ graphError || queryError }}</p>
                 <div v-if="topMatches.length" class="top-matches">
                   <div class="top-matches-head">
                     <span>Top 5 候选结果</span>
-                    <span>按匹配度排序</span>
+                    <span>按匹配度降序</span>
                   </div>
                   <div class="top-match-list">
                     <button
@@ -2717,6 +2695,7 @@ const TreeBranch: ReturnType<typeof defineComponent> = defineComponent({
                       :key="match.id"
                       type="button"
                       :class="['top-match', { active: selectedFaultNodeId === match.id }]"
+                      :disabled="isQuerying || isLoading || dialogIsLoading"
                       :title="topMatchTitle(match)"
                       @click="selectTopMatch(match)"
                     >
@@ -2742,11 +2721,7 @@ const TreeBranch: ReturnType<typeof defineComponent> = defineComponent({
                       <div class="eyebrow">{{ activeViewMeta.graphTitle }}</div>
                     </div>
                     <div class="graph-legend">
-                      <span class="graph-zoom-tools">
-                        <button type="button" class="graph-zoom-btn" @click.stop="zoomGraph(-1)">-</button>
-                        <button type="button" class="graph-zoom-value" @click.stop="resetGraphZoom">{{ graphZoomLabel }}</button>
-                        <button type="button" class="graph-zoom-btn" @click.stop="zoomGraph(1)">+</button>
-                      </span>
+                      <GraphZoomControls :canvas="pageCanvas" />
                       <span><i class="legend-dot legend-dot--orange"></i>实体对象</span>
                       <span><i class="legend-dot legend-dot--blue"></i>故障模式</span>
                       <span><i class="legend-dot legend-dot--green"></i>属性要素</span>
@@ -2754,49 +2729,35 @@ const TreeBranch: ReturnType<typeof defineComponent> = defineComponent({
                       <span><i class="legend-causal-line"></i>产生原因 → 后续故障</span>
                       <span><i class="legend-ring"></i>当前焦点</span>
                     </div>
+                    <button
+                      type="button"
+                      class="primary graph-fullscreen"
+                      aria-haspopup="dialog"
+                      :disabled="!pageRenderNodes.length"
+                      @click="openGraphZoom"
+                    >全屏显示查询结果</button>
                   </div>
 
-                  <div ref="graphBoardRef" class="graph-board" role="button" tabindex="0" @click="openGraphZoom" @wheel="handleGraphWheel" @keydown.enter.prevent="openGraphZoom" @keydown.space.prevent="openGraphZoom" @contextmenu.prevent>
-                    <div v-if="pageRenderNodes.length" class="canvas-center-wrap">
-                      <svg :viewBox="`0 0 ${pageGraphCanvasWidth} ${pageGraphCanvasHeight}`" class="graph-svg" :style="pageGraphSvgStyle" aria-label="图谱视图">
-                        <defs>
-                          <marker id="graph-arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth">
-                            <path d="M 1 1 L 10 6 L 1 11 z" class="graph-arrow-head" />
-                          </marker>
-                          <marker id="graph-causal-arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth">
-                            <path d="M 1 1 L 10 6 L 1 11 z" class="graph-causal-arrow-head" />
-                          </marker>
-                        </defs>
-                        <g v-for="edge in pageRenderEdges" :key="`${edge.from}-${edge.to}-${edge.label}`">
-                          <path :d="edge.path" :class="['graph-edge', { 'graph-edge--causal': edge.causal }]" :marker-end="edge.causal ? 'url(#graph-causal-arrow)' : 'url(#graph-arrow)'" />
-                          <text v-if="edge.labelText" :x="edge.labelX" :y="edge.labelY" :class="['graph-edge-label', { 'graph-edge-label--causal': edge.causal }]" text-anchor="middle">
-                            {{ edge.labelText }}
-                          </text>
-                        </g>
-
-                        <g
-                          v-for="node in pageRenderNodes"
-                          :key="node.id"
-                          :class="['graph-node-wrap', { dragging: dragState?.kind === 'graph' && dragState.id === node.id }]"
-                          @pointerdown.stop="startGraphDrag($event, node.id, 'faultPage')"
-                          @contextmenu.prevent
-                          @click.stop="selectNode(node.id)"
-                        >
-                          <title>{{ node.name }}</title>
-                          <circle
-                            :cx="node.x"
-                            :cy="node.y"
-                            :r="node.r"
-                            :fill="node.fill"
-                            :class="['graph-node', { active: graphActiveNodeId === node.id }]"
-                          />
-                          <text :x="node.x" :y="node.y - 6" class="graph-node-text" text-anchor="middle">
-                            <tspan :x="node.x" class="graph-node-name">{{ node.shortName }}</tspan>
-                            <tspan :x="node.x" dy="18" class="graph-node-level">{{ node.level }}</tspan>
-                          </text>
-                        </g>
-                      </svg>
-                    </div>
+                  <div
+                    class="graph-board"
+                    tabindex="0"
+                    role="group"
+                    aria-label="图谱画布，滚轮缩放，按住中键拖动画布"
+                    @keydown.enter.prevent="openGraphZoom"
+                    @keydown.space.prevent="openGraphZoom"
+                  >
+                    <GraphCanvas
+                      v-if="pageRenderNodes.length"
+                      ref="pageCanvas"
+                      :nodes="pageRenderNodes"
+                      :edges="pageRenderEdges"
+                      :active-node-id="graphActiveNodeId"
+                      :ontology="isOntologyView"
+                      :custom="isCustomGraphView"
+                      @select="selectNode"
+                      @move="setGraphNodePosition"
+                      @drag-end="graphDragPreview = undefined"
+                    />
                     <div v-else class="empty">{{ isLoading ? '加载图谱中...' : '暂无数据' }}</div>
                   </div>
                 </section>
@@ -2821,65 +2782,77 @@ const TreeBranch: ReturnType<typeof defineComponent> = defineComponent({
       </div>
     </div>
   </div>
-  <div v-if="isGraphZoomOpen" class="zoom-overlay" @click.self="closeGraphZoom">
-    <div class="zoom-dialog">
-      <div class="zoom-head">
-        <div>
-          <div class="eyebrow">知识图谱放大查看</div>
-          <h2>统一视图</h2>
-        </div>
-        <div class="zoom-actions">
-          <button type="button" class="graph-zoom-btn" @click="zoomGraph(-1)">-</button>
-          <button type="button" class="graph-zoom-value" @click="resetGraphZoom">{{ graphZoomLabel }}</button>
-          <button type="button" class="graph-zoom-btn" @click="zoomGraph(1)">+</button>
-          <button class="zoom-close" type="button" @click="closeGraphZoom">关闭</button>
+  <dialog
+    v-if="isGraphZoomOpen"
+    ref="zoomDialogRef"
+    class="zoom-dialog"
+    aria-label="知识图谱全屏视图"
+    @close="isGraphZoomOpen = false"
+  >
+    <GraphCanvas
+      ref="zoomCanvas"
+      fullscreen
+      :nodes="pageRenderNodes"
+      :edges="pageRenderEdges"
+      :active-node-id="graphActiveNodeId"
+      :ontology="isOntologyView"
+      :custom="isCustomGraphView"
+      @select="selectNode"
+      @move="setGraphNodePosition"
+      @drag-end="graphDragPreview = undefined"
+    />
+    <p v-if="!isOntologyView && queryError" class="zoom-error" role="alert">{{ queryError }}</p>
+    <GraphZoomControls :canvas="zoomCanvas" fullscreen @close="zoomDialogRef?.close()" />
+  </dialog>
+  <!-- 查询候选结果对话框 -->
+  <div v-if="showQueryDialog" class="dialog-overlay" @click.self="showQueryDialog = false">
+    <div class="dialog-container">
+      <div class="dialog-header">
+        <h3>选择故障现象</h3>
+        <p class="dialog-subtitle">系统检测到以下匹配结果，请选择您要查询的故障：</p>
+        <button class="dialog-close" @click="showQueryDialog = false">×</button>
+      </div>
+
+      <div v-if="dialogIsLoading" class="dialog-loading">
+        查询中...
+      </div>
+
+      <div v-else class="dialog-results">
+        <button
+          v-for="match in dialogQueryResults"
+          :key="match.id"
+          class="dialog-result-item"
+          :title="topMatchTitle(match)"
+          :disabled="isQuerying"
+          @click="selectDialogResult(match)"
+        >
+          <div class="dialog-result-rank">{{ match.rank }}</div>
+          <div class="dialog-result-content">
+            <div class="dialog-result-name">{{ match.name }}</div>
+            <div class="dialog-result-meta">
+              <span class="dialog-result-level">{{ match.level }}</span>
+              <span v-if="match.owner" class="dialog-result-owner">{{ match.owner }}</span>
+            </div>
+            <div v-if="match.matchedKeywords.length" class="dialog-result-keywords">
+              命中词：{{ match.matchedKeywords.slice(0, 3).join(' / ') }}
+            </div>
+          </div>
+          <div class="dialog-result-score">{{ match.confidence }}%</div>
+        </button>
+
+        <div v-if="dialogQueryResults.length === 0 && !dialogIsLoading" class="dialog-empty">
+          未找到匹配结果，请尝试其他关键词
         </div>
       </div>
-      <div ref="zoomBoardRef" class="zoom-board" @wheel="handleGraphWheel" @contextmenu.prevent>
-        <div v-if="zoomRenderNodes.length" class="canvas-center-wrap">
-          <svg :viewBox="`0 0 ${zoomGraphCanvasWidth} ${zoomGraphCanvasHeight}`" class="zoom-svg" :style="zoomGraphSvgStyle" aria-label="图谱放大视图">
-            <defs>
-              <marker id="zoom-graph-arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth">
-                <path d="M 1 1 L 10 6 L 1 11 z" class="graph-arrow-head" />
-              </marker>
-              <marker id="zoom-graph-causal-arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth">
-                <path d="M 1 1 L 10 6 L 1 11 z" class="graph-causal-arrow-head" />
-              </marker>
-            </defs>
-            <g v-for="edge in zoomRenderEdges" :key="`zoom-${edge.from}-${edge.to}-${edge.label}`">
-              <path :d="edge.path" :class="['graph-edge', { 'graph-edge--causal': edge.causal }]" :marker-end="edge.causal ? 'url(#zoom-graph-causal-arrow)' : 'url(#zoom-graph-arrow)'" />
-              <text v-if="edge.labelText" :x="edge.labelX" :y="edge.labelY" :class="['graph-edge-label', { 'graph-edge-label--causal': edge.causal }]" text-anchor="middle">
-                {{ edge.labelText }}
-              </text>
-            </g>
-            <g
-              v-for="node in zoomRenderNodes"
-              :key="`zoom-${node.id}`"
-              :class="['graph-node-wrap', { dragging: dragState?.kind === 'graph' && dragState.id === node.id }]"
-              @pointerdown.stop="startGraphDrag($event, node.id, 'zoom')"
-              @contextmenu.prevent
-              @click="selectNode(node.id)"
-            >
-              <title>{{ node.name }}</title>
-              <circle
-                :cx="node.x"
-                :cy="node.y"
-                :r="node.r"
-                :fill="node.fill"
-                :class="['graph-node', { active: graphActiveNodeId === node.id }]"
-              />
-              <text :x="node.x" :y="node.y - 6" class="graph-node-text" text-anchor="middle">
-                <tspan :x="node.x" class="graph-node-name">{{ node.shortName }}</tspan>
-                <tspan :x="node.x" dy="18" class="graph-node-level">{{ node.level }}</tspan>
-              </text>
-            </g>
-          </svg>
-        </div>
+
+      <div class="dialog-footer">
+        <button class="dialog-cancel" @click="showQueryDialog = false">取消</button>
       </div>
     </div>
   </div>
 </template>
 
+<style scoped src="@/components/graphCanvasControls.css"></style>
 <style scoped>
 :global(body){margin:0;font-family:"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:linear-gradient(180deg,#eef4fb,#f8fbff);color:#13253f}
 :global(*){box-sizing:border-box}
@@ -2909,8 +2882,16 @@ const TreeBranch: ReturnType<typeof defineComponent> = defineComponent({
 .menu-item-title{font-size:14px;font-weight:900;color:#fff}
 .menu-item-note{font-size:11px;line-height:1.4;color:#bdd1ef}
 .main{padding:18px;display:grid;gap:14px;overflow:hidden;min-height:0;min-width:0}
-.main--ontology{grid-template-rows:minmax(0,1fr)}
-.main--fault{grid-template-rows:auto minmax(0,1fr)}
+.main--ontology{grid-template-rows:auto minmax(0,1fr)}
+.main--fault{grid-template-rows:auto auto minmax(0,1fr)}
+.graph-switcher{display:grid;grid-template-columns:minmax(0,1fr) minmax(260px,360px);gap:14px;align-items:end;padding:12px 14px;border:1px solid #cbdcf2;border-radius:16px;background:linear-gradient(135deg,#f7fbff,#eef5ff);color:#17355e}
+.graph-switcher strong{display:block;margin-top:5px;font-size:15px}
+.graph-version{display:inline-block;margin-left:6px;padding:2px 8px;border-radius:6px;background:#dceaff;color:#234eae;font-size:13px}
+.graph-switcher label{display:grid;gap:6px;color:#5f7598;font-size:12px;font-weight:800}
+.graph-switcher select{min-height:38px;padding:0 10px;border:1px solid #b9cbe5;border-radius:10px;background:#fff;color:#17355e;font:inherit;font-weight:700}
+.graph-switcher__error{grid-column:1 / -1;margin:0;color:#b42318;font-size:12px;font-weight:700}
+.empty-graph-state{grid-row:2 / -1;display:grid;place-content:center;justify-items:center;gap:14px;color:#456180;font-size:18px}
+.empty-graph-state a{color:#1956b7;font-weight:700}
 .view-header{display:flex;align-items:center;min-height:118px}
 .view-header-copy{display:grid;gap:6px}
 .view-header h2{margin:0;font-size:28px;line-height:1.05;color:#17355e}
@@ -2940,12 +2921,29 @@ textarea,.query-input{width:100%;min-height:64px;height:64px;border:1px solid #d
 .top-match-meta{display:flex;gap:6px;min-width:0;color:#6b7f9d;font-size:10px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .top-match-score{font-size:12px;font-weight:900;color:#0f766e}
 .content-grid{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:14px;min-height:0;overflow:hidden;align-items:stretch}
-.canvas-center-wrap{min-width:100%;width:max-content;min-height:100%;display:flex;justify-content:center;align-items:center}
 .graph-panel{position:relative;display:grid;grid-template-rows:auto minmax(0,1fr);min-height:0;height:100%}
-.graph-panel--ontology .graph-board{min-height:0}
 .panel-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px}
+.panel-head > .graph-legend, .panel-head > .panel-actions { margin-left: auto; }
 .panel-hint{max-width:460px}
 .panel-actions{display:grid;gap:8px;justify-items:end;min-width:0}
+.panel-primary-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0}
+.graph-node-search{width:320px;height:36px;border:1px solid #cbd8ea;border-radius:10px;background:#fff;display:grid;grid-template-columns:30px minmax(0,1fr) auto 28px;align-items:center;box-shadow:0 6px 14px rgba(33,83,174,.08);transition:border-color .18s ease,box-shadow .18s ease}
+.graph-node-search-scope{margin:6px 0 0;color:#557099;font-size:12px;font-weight:700}
+.graph-node-search:focus-within{border-color:#77a2e8;box-shadow:0 0 0 3px rgba(45,130,255,.1)}
+.graph-node-search-icon{display:grid;place-items:center;color:#7890b2;font-size:18px;font-weight:900;line-height:1}
+.graph-node-search input{width:100%;min-width:0;height:34px;border:0;outline:0;background:transparent;color:#17355e;font:inherit;font-size:12px;font-weight:700;padding:0}
+.graph-node-search input::placeholder{color:#91a1b8;font-weight:600}
+.graph-node-search input::-webkit-search-cancel-button{display:none}
+.graph-node-search-count{padding:0 5px;color:#557099;font-size:11px;font-weight:800;white-space:nowrap}
+.graph-node-search-clear{width:24px;height:24px;border:0;border-radius:7px;background:transparent;color:#7187a8;font:inherit;font-size:18px;line-height:1;cursor:pointer;display:grid;place-items:center;padding:0}
+.graph-node-search-clear:hover{background:#edf4ff;color:#285faf}
+.fuzzy-search-toggle{height:32px;display:inline-flex;align-items:center;gap:6px;color:#557099;font-size:11px;font-weight:800;white-space:nowrap;cursor:pointer;user-select:none}
+.fuzzy-search-toggle input{position:absolute;opacity:0;pointer-events:none}
+.fuzzy-search-switch{position:relative;width:30px;height:17px;border-radius:999px;background:#c5d2e3;box-shadow:inset 0 0 0 1px rgba(77,105,145,.12);transition:background .18s ease}
+.fuzzy-search-switch::after{content:"";position:absolute;left:2px;top:2px;width:13px;height:13px;border-radius:999px;background:#fff;box-shadow:0 2px 5px rgba(31,65,112,.25);transition:transform .18s ease}
+.fuzzy-search-toggle input:checked + .fuzzy-search-switch{background:#2d82ff}
+.fuzzy-search-toggle input:checked + .fuzzy-search-switch::after{transform:translateX(13px)}
+.fuzzy-search-toggle input:focus-visible + .fuzzy-search-switch{outline:2px solid #77a2e8;outline-offset:2px}
 .node-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 .node-action{border:1px solid #cbd8ea;border-radius:8px;background:#fff;color:#17355e;font:inherit;font-size:12px;font-weight:900;min-height:30px;padding:0 12px;cursor:pointer;box-shadow:0 6px 14px rgba(33,83,174,.08)}
 .node-action:hover:not(:disabled){background:#eef5ff;border-color:#9ab7e8}
@@ -2956,14 +2954,16 @@ textarea,.query-input{width:100%;min-height:64px;height:64px;border:1px solid #d
 .node-form--floating{position:absolute;top:60px;right:14px;left:auto;z-index:8;width:min(780px,calc(100% - 28px));box-shadow:0 18px 36px rgba(21,49,91,.18)}
 .node-form label{display:grid;gap:4px;color:#5d718f;font-size:11px;font-weight:900}
 .node-form input,.node-form select{height:32px;min-width:154px;border:1px solid #cddbed;border-radius:8px;background:#fff;color:#17355e;font:inherit;font-size:12px;padding:0 9px}
+.node-form-links,.node-form-attributes{width:100%;min-width:0;margin:0;border:1px solid #d8e3f1;border-radius:8px;padding:10px;display:grid;gap:8px}
+.node-form-links{justify-items:start}
+.node-form-attributes{grid-template-columns:repeat(auto-fit,minmax(154px,1fr));max-height:280px;overflow:auto}
+.node-form-attributes input,.node-form-attributes select{width:100%;min-width:0}
+.node-form-links legend,.node-form-attributes legend,.node-form-hint{color:#5d718f;font-size:12px;font-weight:700}
+.node-form-hint{margin:0}
+.node-form-link-row{width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr)) auto;align-items:end;gap:8px}
+.node-form-link-row select{width:100%;min-width:0}
 .node-form-actions{display:flex;gap:8px;align-items:center}
 .node-operation-error{width:100%;margin:0;color:#b4233a;font-size:12px;font-weight:800}
-.graph-legend{display:flex;gap:14px;flex-wrap:wrap;justify-content:flex-end;color:#627594;font-size:13px;font-weight:700}
-.graph-legend span{display:inline-flex;align-items:center;gap:8px}
-.graph-zoom-tools{padding:2px 6px;border-radius:999px;background:#eef5ff;border:1px solid #d7e3f2}
-.graph-zoom-btn,.graph-zoom-value{border:0;border-radius:999px;background:#fff;color:#275aaf;font:inherit;font-weight:900;min-width:28px;height:26px;padding:0 9px;cursor:pointer;box-shadow:0 4px 12px rgba(33,83,174,.12)}
-.graph-zoom-value{min-width:58px;color:#17355e}
-.graph-zoom-btn:hover,.graph-zoom-value:hover{background:#dfeaff}
 .legend-dot{width:12px;height:12px;border-radius:999px;display:inline-block}
 .legend-dot--orange{background:#ff9b24}
 .legend-dot--blue{background:#4f79d4}
@@ -2972,26 +2972,6 @@ textarea,.query-input{width:100%;min-height:64px;height:64px;border:1px solid #d
 .legend-dot--bright-red{background:#ff2d2d}
 .legend-causal-line{position:relative;width:24px;height:0;border-top:4px solid #e43d30;display:inline-block}
 .legend-causal-line::after{content:"";position:absolute;right:-1px;top:-6px;border-left:7px solid #e43d30;border-top:4px solid transparent;border-bottom:4px solid transparent}
-.legend-ring{width:12px;height:12px;border-radius:999px;display:inline-block;background:#fff;border:3px solid #ef1d2f;box-shadow:0 0 0 2px rgba(239,29,47,.18)}
-.graph-board{position:relative;margin-top:12px;height:100%;min-height:420px;overflow:auto;scrollbar-gutter:stable both-edges;border-radius:20px;border:1px solid #d8e3f1;background:
-radial-gradient(circle at 24px 24px,rgba(120,152,208,.14) 1.2px,transparent 1.2px),
-linear-gradient(180deg,#ffffff,#eef5ff);
-background-size:28px 28px,100% 100%;
-box-shadow:inset 0 1px 0 rgba(255,255,255,.9);cursor:zoom-in}
-.graph-svg{width:100%;min-width:1520px;display:block}
-.graph-edge{fill:none;stroke:#5a86df;stroke-width:3;stroke-linecap:round;filter:drop-shadow(0 3px 6px rgba(90,134,223,.18))}
-.graph-arrow-head{fill:#5a86df}
-.graph-edge--causal{stroke:#e43d30;stroke-width:5;filter:drop-shadow(0 4px 8px rgba(228,61,48,.24))}
-.graph-causal-arrow-head{fill:#e43d30}
-.graph-edge-label{font-size:12px;font-weight:900;fill:#275aaf;paint-order:stroke;stroke:rgba(255,255,255,.96);stroke-width:7px;stroke-linejoin:round;pointer-events:none}
-.graph-edge-label--causal{font-size:14px;fill:#b42318}
-.graph-node-wrap{cursor:grab;touch-action:none}
-.graph-node-wrap.dragging{cursor:grabbing}
-.graph-node{stroke:#3768c5;stroke-width:2;transition:all .2s ease;filter:drop-shadow(0 10px 20px rgba(28,55,102,.16))}
-.graph-node.active{stroke:#ef1d2f;stroke-width:5;filter:drop-shadow(0 0 22px rgba(239,29,47,.34))}
-.graph-node-text{pointer-events:none;paint-order:stroke;stroke:rgba(0,0,0,.08);stroke-width:2px;stroke-linejoin:round}
-.graph-node-name{font-size:11px;font-weight:900;fill:#fff}
-.graph-node-level{font-size:13px;font-weight:900;fill:#f3f8ff}
 .empty{display:grid;place-items:center;min-height:100%;color:#6b81a4;font-weight:800}
 .side-column{display:grid;grid-template-rows:minmax(0,1fr);gap:12px;min-height:0;height:100%}
 .card-hint{margin:6px 0 0;color:#667a98;line-height:1.45;font-size:12px}
@@ -3032,13 +3012,251 @@ box-shadow:inset 0 1px 0 rgba(255,255,255,.9);cursor:zoom-in}
 @media (max-width: 1200px){
   .query-body{grid-template-columns:minmax(0,1fr)}
   .primary{min-height:40px}
+  .graph-switcher{grid-template-columns:1fr}
 }
-.zoom-overlay{position:fixed;inset:0;background:rgba(10,23,43,.42);display:grid;place-items:center;padding:24px;z-index:50}
-.zoom-dialog{width:min(96vw,1480px);height:min(92vh,980px);background:rgba(255,255,255,.98);border:1px solid #dbe6f3;border-radius:28px;box-shadow:0 24px 60px rgba(15,36,71,.24);display:grid;grid-template-rows:auto minmax(0,1fr);overflow:hidden}
-.zoom-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;padding:18px 20px 10px}
-.zoom-head h2{margin:8px 0 0;font-size:30px;line-height:1.05;color:#17355e}
-.zoom-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
-.zoom-close{border:0;border-radius:999px;background:linear-gradient(135deg,#2d82ff,#134db7);color:#fff;font-weight:900;padding:0 16px;min-height:38px;cursor:pointer;box-shadow:0 12px 24px rgba(29,89,193,.22)}
-.zoom-board{margin:0 20px 20px;overflow:auto;border-radius:22px;border:1px solid #d8e3f1;background:radial-gradient(circle at 24px 24px,rgba(120,152,208,.14) 1.2px,transparent 1.2px),linear-gradient(180deg,#ffffff,#eef5ff);background-size:28px 28px,100% 100%;scrollbar-gutter:stable both-edges}
-.zoom-svg{width:100%;min-width:1520px;display:block}
+.zoom-error{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);background:#fff1f1;color:#a01b29;padding:8px 16px;border-radius:10px}
+/* 对话框样式 */
+.dialog-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(10, 23, 43, 0.6);
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  z-index: 100;
+  backdrop-filter: blur(4px);
+}
+
+.dialog-container {
+  width: min(92vw, 640px);
+  max-height: 80vh;
+  background: #ffffff;
+  border-radius: 24px;
+  box-shadow: 0 24px 60px rgba(15, 36, 71, 0.3);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: dialogSlideIn 0.25s ease;
+}
+
+@keyframes dialogSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(-20px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.dialog-header {
+  position: relative;
+  padding: 20px 24px 16px;
+  border-bottom: 1px solid #e8edf5;
+  flex-shrink: 0;
+}
+
+.dialog-header h3 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 900;
+  color: #17355e;
+}
+
+.dialog-subtitle {
+  margin: 6px 0 0;
+  color: #6b81a4;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.dialog-close {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 999px;
+  background: #f1f5fa;
+  color: #6b81a4;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  transition: all 0.2s ease;
+}
+
+.dialog-close:hover {
+  background: #e8edf5;
+  color: #17355e;
+}
+
+.dialog-loading {
+  padding: 48px 24px;
+  text-align: center;
+  color: #6b81a4;
+  font-weight: 700;
+  font-size: 16px;
+}
+
+.dialog-results {
+  padding: 16px 24px 20px;
+  overflow-y: auto;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dialog-result-item {
+  width: 100%;
+  border: 1px solid #dce6f2;
+  border-radius: 12px;
+  background: #fafcff;
+  padding: 12px 14px;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  text-align: left;
+  color: #17355e;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.dialog-result-item:hover {
+  border-color: #7ba8f4;
+  background: #eef5ff;
+  transform: translateX(4px);
+  box-shadow: 0 4px 12px rgba(45, 130, 255, 0.12);
+}
+
+.dialog-result-item:active {
+  transform: scale(0.98);
+}
+
+.dialog-result-rank {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  background: #dfeaff;
+  color: #2359b0;
+  font-size: 12px;
+  font-weight: 900;
+  flex-shrink: 0;
+}
+
+.dialog-result-content {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dialog-result-name {
+  font-size: 15px;
+  font-weight: 900;
+  color: #17355e;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dialog-result-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: #6b81a4;
+  font-weight: 600;
+}
+
+.dialog-result-level {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #eef2f8;
+  color: #4a6085;
+  font-size: 11px;
+}
+
+.dialog-result-owner {
+  color: #5f7391;
+}
+
+.dialog-result-score {
+  font-size: 14px;
+  font-weight: 900;
+  color: #0f766e;
+  flex-shrink: 0;
+}
+
+.dialog-result-keywords {
+  font-size: 11px;
+  color: #8a9bb5;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dialog-empty {
+  padding: 32px 0;
+  text-align: center;
+  color: #8a9bb5;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.dialog-footer {
+  padding: 12px 24px 20px;
+  border-top: 1px solid #e8edf5;
+  flex-shrink: 0;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.dialog-cancel {
+  border: 1px solid #dce6f2;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #6b81a4;
+  font-weight: 700;
+  padding: 8px 24px;
+  cursor: pointer;
+  font-size: 14px;
+  transition: all 0.2s ease;
+}
+
+.dialog-cancel:hover {
+  background: #f1f5fa;
+  border-color: #bccfe2;
+  color: #17355e;
+}
+
+@media (max-width: 640px) {
+  .dialog-container {
+    width: 96vw;
+    max-height: 90vh;
+  }
+
+  .dialog-result-item {
+    grid-template-columns: 1fr;
+    gap: 4px;
+    padding: 10px 12px;
+  }
+
+  .dialog-result-rank {
+    display: none;
+  }
+
+  .dialog-result-score {
+    font-size: 12px;
+    align-self: flex-end;
+  }
+}
 </style>

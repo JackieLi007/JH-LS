@@ -48,6 +48,7 @@ pkg/
 三元组抽取结果/
 文档抽取结果/
 图片抽取结果/
+artifacts/ontologies/
 
 # Cypress
 /cypress/videos/

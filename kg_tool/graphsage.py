@@ -119,6 +119,14 @@ def _negative_pairs(num_nodes: int, edge_lookup: set[tuple[int, int]], count: in
     return pairs
 
 
+def _pair_scores(embeddings: torch.Tensor, src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+    # Nodes occur in many pairs. Advanced indexing can accumulate their gradients
+    # in varying orders across CPU threads, even with a fixed training seed.
+    left = embeddings.index_select(0, src)
+    right = embeddings.index_select(0, dst)
+    return (left * right).sum(dim=1)
+
+
 def train_graphsage_embeddings(
     graph: Graph,
     node_order: list[str],
@@ -148,7 +156,7 @@ def train_graphsage_embeddings(
     for epoch in range(config.epochs):
         optimizer.zero_grad()
         embeddings = model(x, adjacency_tensor)
-        pos_score = (embeddings[pos_src] * embeddings[pos_dst]).sum(dim=1)
+        pos_score = _pair_scores(embeddings, pos_src, pos_dst)
 
         negative_pairs = _negative_pairs(
             num_nodes=len(node_order),
@@ -159,7 +167,7 @@ def train_graphsage_embeddings(
         if negative_pairs:
             neg_src = torch.tensor([src for src, _ in negative_pairs], device=device)
             neg_dst = torch.tensor([dst for _, dst in negative_pairs], device=device)
-            neg_score = (embeddings[neg_src] * embeddings[neg_dst]).sum(dim=1)
+            neg_score = _pair_scores(embeddings, neg_src, neg_dst)
             loss = -F.logsigmoid(pos_score).mean() - F.logsigmoid(-neg_score).mean()
         else:
             loss = -F.logsigmoid(pos_score).mean()

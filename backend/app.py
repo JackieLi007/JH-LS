@@ -19,6 +19,7 @@ from typing import Any
 from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
+from uuid import uuid4
 
 from flask import Flask, g, has_request_context, jsonify, request
 from flask_cors import CORS
@@ -32,12 +33,38 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from backend.offline_config import configure_offline_environment, offline_enabled, url_allowed_in_offline
 from backend.fknow_routes import register_fknow_routes
+from backend.ontology_routes import ontology_api
+from backend.ontology_attributes import attribute_patch, attribute_value_kind, stored_attribute_property_key
+from backend.graph_ontology_service import (
+    OBSERVED_ONTOLOGY_ID,
+    graph_node_attribute_definitions,
+    graph_node_ontology_type,
+    graph_ontology_catalog,
+)
+from backend.graph_registry import (
+    GraphRegistryError,
+    create_registered_graph,
+    delete_registered_graph,
+    default_graph_database,
+    graph_operation_lock,
+    graph_summary,
+    graph_version_history_path,
+    list_graph_summaries,
+    neo4j_password as get_neo4j_password,
+    neo4j_uri as get_neo4j_uri,
+    neo4j_user as get_neo4j_username,
+    request_graph_database,
+    select_request_graph,
+    touch_graph,
+)
 from backend.fault_query_config import (
     fault_query_config,
     relation_group_for_edge,
     semantic_role_for_node,
 )
 from kg_tool.search_text import SYNONYM_GROUPS, build_search_text
+from kg_tool.graph_edits import GraphEdit
+from kg_tool.versioning import list_triple_versions, record_triple_version
 
 configure_offline_environment()
 
@@ -46,8 +73,16 @@ DEFAULT_LOCAL_LLM_MODEL = 'Qwen3-Next-80B-A3B-Instruct'
 DEFAULT_BERT_MODEL_NAME = 'bert-base-chinese'
 ATTRIBUTE_MATERIALIZE_LOCK = Lock()
 FAULT_SEARCH_INDEX_LOCK = Lock()
-FAULT_SEARCH_INDEX_READY = False
+FAULT_SEARCH_INDEX_READY: set[str] = set()
 FAULT_SEARCH_INDEX_NAME = 'fault_node_search'
+FAULT_TOP_MATCH_LIMIT = 5
+FAULT_CHAIN_RANK_CRITERIA = (
+    ('entityEntryPriority', -1),
+    ('unrelatedPenalty', 1),
+    ('faultChainScore', -1),
+    ('finalRelevanceScore', -1),
+    ('subjectMatchScore', -1),
+)
 AUTH_COOKIE_NAME = 'jh_auth'
 AUTH_SESSION_MAX_AGE = 12 * 60 * 60
 AUTH_RUNTIME_SECRET = secrets.token_urlsafe(32)
@@ -57,11 +92,15 @@ AUTH_PUBLIC_API_PATHS = {
     '/api/auth/me',
 }
 AUTH_EDITOR_API_RULES = {
+    ('GET', '/api/kg/versions'),
+    ('POST', '/api/kg/versions/compare'),
     ('POST', '/api/graph/nodes'),
     ('POST', '/api/parse-preview'),
     ('POST', '/api/extract'),
     ('POST', '/api/kg/build'),
     ('POST', '/api/kg/rollback'),
+    ('POST', '/api/kg/versions/save-as'),
+    ('POST', '/api/graphs'),
 }
 
 
@@ -405,7 +444,11 @@ def read_auth_user() -> dict[str, str] | None:
 
 
 def editor_api_required() -> bool:
-    if request.method in {'PATCH', 'DELETE'} and request.path.startswith('/api/graph/nodes/'):
+    if request.blueprint == ontology_api.name:
+        return True
+    if request.method in {'GET', 'PATCH', 'DELETE'} and request.path.startswith('/api/graph/nodes/'):
+        return True
+    if request.method in {'PATCH', 'DELETE'} and request.path.startswith('/api/graphs/'):
         return True
     return (request.method, request.path) in AUTH_EDITOR_API_RULES
 
@@ -418,6 +461,23 @@ def create_app() -> Flask:
     app = Flask(__name__)
     app.json.sort_keys = False
     CORS(app, supports_credentials=True)
+
+    @app.before_request
+    def select_knowledge_graph() -> Any:
+        """Resolve the graph selected by the client before any Neo4j work."""
+        if not request.path.startswith('/api/') or request.blueprint == ontology_api.name:
+            return None
+        if (request.method == 'OPTIONS' or request.path in AUTH_PUBLIC_API_PATHS
+                or request.path in {'/api/graphs', '/api/schema', '/api/bert/status'}
+                or request.path.startswith('/api/graphs/')):
+            return None
+        try:
+            if request.path == '/api/health' and not default_graph_database():
+                return None
+            select_request_graph()
+        except GraphRegistryError as exc:
+            return jsonify({'message': str(exc), 'error': str(exc)}), 400
+        return None
 
     @app.before_request
     def authenticate_api_request() -> Any:
@@ -517,13 +577,18 @@ def create_app() -> Flask:
 
     @app.get('/api/health')
     def health() -> Any:
-        with get_driver().session(database=get_database()) as session:
-            node_count = session.run('MATCH (n) RETURN count(n) AS count').single()['count']
-            edge_count = session.run('MATCH ()-[r]->() RETURN count(r) AS count').single()['count']
+        database = get_database()
+        with get_driver().session(database=database or 'system') as session:
+            if database:
+                node_count = session.run('MATCH (n) RETURN count(n) AS count').single()['count']
+                edge_count = session.run('MATCH ()-[r]->() RETURN count(r) AS count').single()['count']
+            else:
+                session.run('SHOW DATABASES YIELD name').consume()
+                node_count = edge_count = 0
         return jsonify({
             'status': 'ok',
             'uri': get_neo4j_uri(),
-            'database': get_database() or 'neo4j',
+            'database': database,
             'nodeCount': node_count,
             'edgeCount': edge_count,
             'llmEnabled': is_llm_query_enabled(),
@@ -531,6 +596,44 @@ def create_app() -> Flask:
             'llmModel': get_llm_model(),
             'bert': bert_diagnostics(load_model=False),
         })
+
+    @app.get('/api/graphs')
+    def graphs() -> Any:
+        try:
+            return jsonify({
+                'graphs': list_graph_summaries(),
+                'defaultDatabase': default_graph_database(),
+            })
+        except GraphRegistryError as exc:
+            return jsonify({'message': str(exc)}), 503
+
+    @app.post('/api/graphs')
+    def create_graph() -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            graph_record = create_registered_graph(
+                payload.get('name'),
+                payload.get('description', ''),
+            )
+            return jsonify({
+                'message': '图谱已创建',
+                'graph': graph_summary(graph_record),
+            }), 201
+        except GraphRegistryError as exc:
+            return jsonify({'message': str(exc), 'error': str(exc)}), 400
+
+    @app.delete('/api/graphs/<database>')
+    def delete_graph(database: str) -> Any:
+        try:
+            deleted = delete_registered_graph(database)
+            FAULT_SEARCH_INDEX_READY.discard(deleted['database'])
+            return jsonify({
+                'message': '图谱已删除',
+                'deletedDatabase': deleted['database'],
+                'defaultDatabase': default_graph_database(),
+            })
+        except GraphRegistryError as exc:
+            return jsonify({'message': str(exc), 'error': str(exc)}), 400
 
     @app.get('/api/bert/status')
     def bert_status() -> Any:
@@ -551,6 +654,14 @@ def create_app() -> Flask:
         except ValueError as exc:
             return jsonify(build_api_envelope(False, 400, str(exc), {'graph': build_graph_payload()})), 400
         return jsonify(build_api_envelope(True, 200, '节点已新增', result))
+
+    @app.get('/api/graph/nodes/<path:node_id>')
+    def graph_node_edit_details(node_id: str) -> Any:
+        try:
+            result = editable_graph_node(node_id)
+        except ValueError as exc:
+            return jsonify(build_api_envelope(False, 400, str(exc), None)), 400
+        return jsonify(build_api_envelope(True, 200, 'ok', result))
 
     @app.patch('/api/graph/nodes/<path:node_id>')
     def update_graph_node(node_id: str) -> Any:
@@ -601,8 +712,9 @@ def create_app() -> Flask:
         if not text:
             return respond(build_api_envelope(False, 400, '请先输入故障现象。', empty_query_result()), 400)
 
+        preferred_node_id = str(payload.get('preferredNodeId') or '').strip()
         try:
-            ranked, graph = query_fault_chain_from_neo4j(text)
+            ranked, graph = query_fault_chain_from_neo4j(text, preferred_node_id=preferred_node_id)
         except Exception as exc:
             log_query_backend_strategy(text)
             print(f"[FaultQuery][INDEX_ERROR] {exc}", flush=True)
@@ -662,6 +774,7 @@ def create_app() -> Flask:
         return jsonify(build_api_envelope(True, 200, '操作成功', infer_fta_results(read_fault_mode_inputs())))
 
     register_fknow_routes(app)
+    app.register_blueprint(ontology_api)
 
     return app
 
@@ -692,7 +805,7 @@ def build_query_result_payload(
         'nodes': subgraph['nodes'],
         'edges': subgraph['edges'],
     }
-    for key in ('primaryFaultNodeId', 'primaryChainNodeIds', 'focusCauseNodeIds'):
+    for key in ('primaryFaultNodeId', 'primaryChainNodeIds', 'focusCauseNodeIds', 'directFaultNodeIds'):
         if key in subgraph:
             payload_subgraph[key] = subgraph[key]
     return {
@@ -719,7 +832,7 @@ def normalize_top_matches_payload(raw_matches: Any) -> list[dict[str, Any]]:
         return []
 
     matches: list[dict[str, Any]] = []
-    for index, raw_match in enumerate(raw_matches[:5], start=1):
+    for raw_match in raw_matches[:FAULT_TOP_MATCH_LIMIT]:
         if not isinstance(raw_match, dict):
             continue
         node_id = str(raw_match.get('id') or '').strip()
@@ -727,7 +840,6 @@ def normalize_top_matches_payload(raw_matches: Any) -> list[dict[str, Any]]:
         if not node_id or not name:
             continue
         matches.append({
-            'rank': int(raw_match.get('rank') or index),
             'id': node_id,
             'name': name,
             'level': str(raw_match.get('level') or ''),
@@ -736,6 +848,9 @@ def normalize_top_matches_payload(raw_matches: Any) -> list[dict[str, Any]]:
             'confidence': max(1, min(100, float(raw_match.get('confidence') or 0))),
             'matchedKeywords': raw_match.get('matchedKeywords') if isinstance(raw_match.get('matchedKeywords'), list) else [],
         })
+    matches.sort(key=lambda match: -match['confidence'])
+    for rank, match in enumerate(matches, start=1):
+        match['rank'] = rank
     return matches
 
 
@@ -1113,26 +1228,23 @@ def single_point_code(value: str | None) -> str | None:
     return value
 
 
-@lru_cache(maxsize=1)
 def get_driver():
-    return GraphDatabase.driver(get_neo4j_uri(), auth=(get_neo4j_username(), get_neo4j_password()))
+    return _cached_driver(get_neo4j_uri())
 
 
-def get_neo4j_uri() -> str:
-    return os.environ.get('NEO4J_URI', 'bolt://127.0.0.1:7687')
-
-
-def get_neo4j_username() -> str:
-    return os.environ.get('NEO4J_USERNAME', 'neo4j')
-
-
-def get_neo4j_password() -> str:
-    return os.environ.get('NEO4J_PASSWORD', '').strip() or '123456789'
+@lru_cache(maxsize=1)
+def _cached_driver(uri: str):
+    return GraphDatabase.driver(uri, auth=(get_neo4j_username(), get_neo4j_password()))
 
 
 def get_database() -> str | None:
-    database = os.environ.get('NEO4J_DATABASE', '').strip()
-    return database or None
+    try:
+        return request_graph_database()
+    except GraphRegistryError:
+        if os.environ.get('NEO4J_INSTANCE', '').strip():
+            return None
+        database = os.environ.get('NEO4J_DATABASE', '').strip()
+        return database or None
 
 
 def quote_cypher_identifier(identifier: str) -> str:
@@ -1172,6 +1284,7 @@ def ensure_fault_attribute_nodes_from_properties_once() -> None:
             '''
             MATCH (fault)
             WHERE any(label IN labels(fault) WHERE label IN ['单机级故障模式', 'UnitFailureMode'])
+              AND fault.ontology_type_id IS NULL
             RETURN elementId(fault) AS id, properties(fault) AS props
             '''
         ).data()
@@ -1223,13 +1336,17 @@ def ensure_fault_attribute_nodes_from_properties_once() -> None:
                 ).consume()
 
 
-def fetch_graph_from_neo4j() -> dict[str, list[dict[str, Any]]]:
+def fetch_graph_from_neo4j(*, materialize_attributes: bool = True) -> dict[str, list[dict[str, Any]]]:
     fetch_started = time.perf_counter()
     materialize_started = time.perf_counter()
-    ensure_fault_attribute_nodes_from_properties()
+    if materialize_attributes:
+        ensure_fault_attribute_nodes_from_properties()
     record_fault_chain_step('neo4j_materialize_attributes', materialize_started)
     node_query = 'MATCH (n) RETURN elementId(n) AS id, labels(n)[0] AS label, properties(n) AS props ORDER BY label, coalesce(n.owner, ""), coalesce(n.name, "")'
-    edge_query = 'MATCH (a)-[r]->(b) RETURN elementId(a) AS source, type(r) AS relation, elementId(b) AS target ORDER BY relation'
+    edge_query = (
+        'MATCH (a)-[r]->(b) RETURN elementId(a) AS source, type(r) AS relation, '
+        'elementId(b) AS target, r.ontology_relation_id AS ontologyRelationId ORDER BY relation'
+    )
     with get_driver().session(database=get_database()) as session:
         node_query_started = time.perf_counter()
         node_records = session.run(node_query).data()
@@ -1279,6 +1396,8 @@ def explain_slow_neo4j_query(session: Any, name: str, query: str, cost_ms: float
 def is_ontology_placeholder_record(record: dict[str, Any]) -> bool:
     label = str(record.get('label') or '').strip()
     props = record.get('props') or {}
+    if props.get('ontology_type_id') or props.get('created_from') == 'manual_ontology':
+        return False
     name = str(props.get('name') or props.get('owner') or label).strip()
     owner = str(props.get('owner') or '').strip()
     raw_text = str(props.get('raw_text') or '').strip()
@@ -1292,28 +1411,43 @@ def is_ontology_placeholder_record(record: dict[str, Any]) -> bool:
     )
 
 
+def read_graph_version_records(database: str) -> list[dict[str, Any]]:
+    try:
+        return list_triple_versions(history_path=graph_version_history_path(database))
+    except (OSError, ValueError) as exc:
+        print(f"[KGVersion] current version unavailable: {exc}", flush=True)
+        return []
+
+
+def current_graph_ontology_catalog(graph, versions, database):
+    current = getattr(g, 'knowledge_graph', None) if has_request_context() else None
+    is_default = current.get('isDefault', False) if current else database == default_graph_database()
+    return graph_ontology_catalog(graph, versions, is_default=is_default)
+
+
 def build_graph_payload() -> dict[str, Any]:
-    graph = fetch_graph_from_neo4j()
+    from backend.kg_pipeline_service import version_record_summary
+
+    # Viewing a graph must not rewrite thousands of legacy attributes first.
+    graph = fetch_graph_from_neo4j(materialize_attributes=False)
+    database = request_graph_database()
+    versions = read_graph_version_records(database)
+    catalog, tree_mode = current_graph_ontology_catalog(graph, versions, database)
+    for node in graph['nodes']:
+        assigned = graph_node_ontology_type(node, catalog)
+        if assigned:
+            node['graphOntologyId'], node['graphNodeTypeId'] = assigned
     return {
         'nodes': graph['nodes'],
         'edges': graph['edges'],
         'hierarchyTree': build_hierarchy_tree(graph['nodes']),
         'ontologyTree': build_ontology_tree(graph['nodes'], graph['edges']),
+        'ontologyTreeMode': tree_mode,
+        'ontologies': catalog,
         'defaultNodeId': graph['nodes'][0]['id'] if graph['nodes'] else '',
         'stats': {'nodeCount': len(graph['nodes']), 'edgeCount': len(graph['edges'])},
-        'version': current_graph_version_summary(),
+        'version': version_record_summary(versions[-1], details=False) if versions else None,
     }
-
-
-def current_graph_version_summary() -> dict[str, Any] | None:
-    try:
-        from backend.kg_pipeline_service import list_kg_versions
-
-        versions = list_kg_versions(1).get('versions', [])
-        return versions[0] if versions else None
-    except Exception as exc:
-        print(f"[KGVersion] current version unavailable: {exc}", flush=True)
-        return None
 
 
 def build_node_view(record: dict[str, Any]) -> dict[str, Any]:
@@ -1332,6 +1466,12 @@ def build_node_view(record: dict[str, Any]) -> dict[str, Any]:
         'label': label, 'owner': props.get('owner', ''), 'rawText': props.get('raw_text', ''), 'key': props.get('key', ''),
         'alias': props.get('alias', props.get('aliases', '')),
     }
+    if props.get('ontology_id'):
+        node.update(
+            ontologyId=props['ontology_id'],
+            ontologyVersion=props.get('ontology_version'),
+            ontologyTypeId=props.get('ontology_type_id'),
+        )
     node['semanticRole'] = semantic_role_for_node(node)
     return node
 
@@ -1341,7 +1481,7 @@ def build_edge_view(record: dict[str, Any]) -> dict[str, Any]:
     relation = normalize_relation_type(raw_relation)
     edge = {
         'from': record['source'], 'to': record['target'],
-        'label': RELATION_LABELS.get(relation, relation),
+        'label': raw_relation if record.get('ontologyRelationId') else RELATION_LABELS.get(relation, relation),
         'strength': 'critical' if relation in {'LEADS_TO', 'HAS_FAILURE_MODE'} else 'normal',
         'relationType': relation,
         'rawRelationType': raw_relation,
@@ -1361,11 +1501,11 @@ def fault_search_index_labels() -> list[str]:
 
 
 def ensure_fault_search_index() -> None:
-    global FAULT_SEARCH_INDEX_READY
-    if FAULT_SEARCH_INDEX_READY:
+    database = get_database() or 'neo4j'
+    if database in FAULT_SEARCH_INDEX_READY:
         return
     with FAULT_SEARCH_INDEX_LOCK:
-        if FAULT_SEARCH_INDEX_READY:
+        if database in FAULT_SEARCH_INDEX_READY:
             return
         labels = '|'.join(quote_cypher_identifier(label) for label in fault_search_index_labels())
         create_query = (
@@ -1395,7 +1535,7 @@ def ensure_fault_search_index() -> None:
                 session.run('CALL db.awaitIndexes($timeout)', timeout=30).consume()
             except Exception:
                 session.run('CALL db.awaitIndexes()').consume()
-        FAULT_SEARCH_INDEX_READY = True
+        FAULT_SEARCH_INDEX_READY.add(database)
 
 
 def lightweight_query_terms(query_text: str) -> list[str]:
@@ -1769,7 +1909,7 @@ def subgraph_metadata(graph: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
         'averageDepth': 1.0,
         'relationGroupScore': round(sum(relation_scores) / max(1, len(relation_scores)), 6),
     }
-    for key in ('primaryFaultNodeId', 'primaryChainNodeIds', 'focusCauseNodeIds'):
+    for key in ('primaryFaultNodeId', 'primaryChainNodeIds', 'focusCauseNodeIds', 'directFaultNodeIds'):
         if key in graph:
             metadata[key] = graph[key]
     return metadata
@@ -2177,6 +2317,58 @@ def build_query_display_graph(
             target,
         )] = edge
 
+    start_role = semantic_role_for_node(start_node)
+    if start_role == 'entity':
+        direct_fault_node_ids: set[str] = set()
+        for edge in graph['edges']:
+            source = str(edge.get('from') or '')
+            target = str(edge.get('to') or '')
+            neighbor_id = target if source == start_id else source if target == start_id else ''
+            neighbor = node_map.get(neighbor_id)
+            if (
+                neighbor
+                and semantic_role_for_node(neighbor) == 'fault_mode'
+                and relation_group_for_edge(edge) == 'fault_link'
+            ):
+                direct_fault_node_ids.add(neighbor_id)
+                add_edge(edge)
+        return {
+            'nodes': sorted(
+                (node_map[node_id] for node_id in selected_node_ids if node_id in node_map),
+                key=lambda item: (
+                    0 if str(item.get('id') or '') == start_id else 1,
+                    fault_mode_level_rank(item),
+                    str(item.get('name') or ''),
+                ),
+            ),
+            'edges': list(selected_edges.values()),
+            'primaryFaultNodeId': '',
+            'primaryChainNodeIds': [],
+            'focusCauseNodeIds': [],
+            'directFaultNodeIds': sorted(
+                direct_fault_node_ids,
+                key=lambda node_id: (
+                    fault_mode_level_rank(node_map.get(node_id, {})),
+                    str(node_map.get(node_id, {}).get('name') or ''),
+                    node_id,
+                ),
+            ),
+        }
+
+    # Only a selected fault-mode node is allowed to expand a complete causal
+    # chain. Other semantic node types keep a one-hop context.
+    if start_role != 'fault_mode':
+        for edge in graph['edges']:
+            if start_id in {str(edge.get('from') or ''), str(edge.get('to') or '')}:
+                add_edge(edge)
+        return {
+            'nodes': [node_map[node_id] for node_id in selected_node_ids if node_id in node_map],
+            'edges': list(selected_edges.values()),
+            'primaryFaultNodeId': '',
+            'primaryChainNodeIds': [],
+            'focusCauseNodeIds': [],
+        }
+
     # Keep every direct business relation of the matched node. Causal relations
     # are added separately below so only their primary branch is expanded.
     for edge in graph['edges']:
@@ -2426,9 +2618,58 @@ def unrelated_candidate_penalty(query_text: str, candidate: dict[str, Any]) -> f
     return min(0.35, penalty)
 
 
+def find_fault_nodes_by_name(session: Any, name: str, preferred_node_id: str = '') -> list[dict[str, Any]]:
+    records = session.run(
+        """
+        MATCH (node)
+        WITH node, coalesce(labels(node)[0], '') AS label
+        WITH node, label, CASE
+            WHEN toString(node.name) <> '' THEN toString(node.name)
+            WHEN toString(node.owner) <> '' THEN toString(node.owner)
+            ELSE label
+        END AS displayName
+        WHERE toLower(trim(displayName)) = toLower($name)
+        RETURN elementId(node) AS id, label, properties(node) AS props
+        ORDER BY CASE WHEN id = $preferredNodeId THEN 0 ELSE 1 END,
+                 CASE WHEN displayName = $name THEN 0 ELSE 1 END, label, coalesce(node.owner, ''), id
+        """,
+        name=name,
+        preferredNodeId=preferred_node_id,
+    )
+    matches: list[dict[str, Any]] = []
+    for record in records:
+        if is_ontology_placeholder_record(record):
+            continue
+        matches.append({**build_node_view(record), 'exactTextMatch': True, 'score': 100, 'rankSource': 'exact-name'})
+        if len(matches) == FAULT_TOP_MATCH_LIMIT:
+            break
+    return matches
+
+
+def build_fault_chain_for_focus(
+    session: Any, node: dict[str, Any], query_text: str,
+) -> dict[str, Any]:
+    node_id = node['id']
+    graph = merge_all_direct_relations(session, {'nodes': [node], 'edges': []}, node_id)
+    if semantic_role_for_node(node) == 'fault_mode':
+        graph = merge_causal_chains_for_focus(session, graph, node_id, query_text)
+    display_graph = build_query_display_graph(graph, node_id, query_text)
+    node['faultChainSubgraph'] = subgraph_metadata(display_graph)
+    return display_graph
+
+
 def query_fault_chain_from_neo4j(
     query_text: str,
+    preferred_node_id: str = '',
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    database = get_database()
+    with get_driver().session(database=database) as session:
+        name_lookup_started = time.perf_counter()
+        exact_matches = find_fault_nodes_by_name(session, query_text.strip(), preferred_node_id)
+        record_fault_chain_step('exact_name_lookup', name_lookup_started, candidates=len(exact_matches))
+        if exact_matches:
+            return exact_matches, build_fault_chain_for_focus(session, exact_matches[0], query_text)
+
     normalize_started = time.perf_counter()
     terms = lightweight_query_terms(query_text)
     record_fault_chain_step('normalize', normalize_started, variants=len(query_variants(query_text)), terms=len(terms))
@@ -2498,36 +2739,16 @@ def query_fault_chain_from_neo4j(
         candidate['score'] = confidence_ratio_to_percent(
             1.0 if candidate.get('exactTextMatch') else min(candidate['faultChainScore'], 0.99)
         )
+    # Pick the displayed winner before expanding its chain. Break ties on the
+    # unrounded ranking signals so equal percentages retain their relevance order.
     entries.sort(key=lambda item: (
-        -float(item.get('entityEntryPriority', 0.0)),
-        float(item.get('unrelatedPenalty', 0.0)),
-        -float(item['faultChainScore']),
-        -float(item.get('finalRelevanceScore', 0.0)),
-        -float(item.get('subjectMatchScore', 0.0)),
+        -top_match_confidence(query_text, item),
+        *(direction * float(item.get(field, 0.0)) for field, direction in FAULT_CHAIN_RANK_CRITERIA),
         item.get('name', ''),
+        item['id'],
     ))
-    if entries:
-        best_id = str(entries[0].get('id') or '')
-        best_node = {
-            key: value
-            for key, value in entries[0].items()
-            if key != 'faultChainSubgraph'
-        }
-        with get_driver().session(database=get_database()) as session:
-            best_graph = {'nodes': [best_node], 'edges': []}
-            best_graph = merge_all_direct_relations(
-                session,
-                best_graph,
-                best_id,
-            )
-            best_graph = merge_causal_chains_for_focus(
-                session,
-                best_graph,
-                best_id,
-                query_text,
-            )
-        focused_best_graph = build_query_display_graph(best_graph, best_id, query_text)
-        entries[0]['faultChainSubgraph'] = subgraph_metadata(focused_best_graph)
+    with get_driver().session(database=database) as session:
+        build_fault_chain_for_focus(session, entries[0], query_text)
     record_fault_chain_step('candidate_sort', sort_started, candidates=len(entries), paths=path_count)
     return entries, graph
 
@@ -2547,15 +2768,140 @@ def fetch_fault_chain_for_node(
         if not record:
             return None, {'nodes': [], 'edges': []}
         node = build_node_view(dict(record))
-        graph = {'nodes': [node], 'edges': []}
-        graph = merge_all_direct_relations(session, graph, node_id)
-        graph = merge_causal_chains_for_focus(session, graph, node_id, query_text)
-    display_graph = build_query_display_graph(graph, node_id, query_text)
-    node['faultChainSubgraph'] = subgraph_metadata(display_graph)
+        display_graph = build_fault_chain_for_focus(session, node, query_text)
     return node, display_graph
 
 
+def commit_graph_edit(database, action, write):
+    """Called under graph_operation_lock, shared with builds, rollback and save-as."""
+    with ATTRIBUTE_MATERIALIZE_LOCK, get_driver().session(database=database) as session:
+        with session.begin_transaction() as tx:
+            edit = GraphEdit(tx)
+            node_id = write(tx, edit)
+            changes = edit.changes()
+            if not changes['nodes'] and not changes['relationships']:
+                tx.rollback()
+                return node_id
+            primary = next((item for item in changes['nodes'] if item['id'] == node_id), None)
+            if primary is None:
+                primary = changes['nodes'][0] if changes['nodes'] else {}
+            node = primary.get('after') or primary.get('before') or {}
+            properties = node.get('properties', {})
+            title = {'create': '新增节点', 'update': '修改节点', 'delete': '删除节点'}[action]
+            user = getattr(g, 'auth_user', None) if has_request_context() else None
+            payload = {
+                'sourceType': 'manual', 'action': action,
+                'title': f"{title} · {properties.get('name', '')}",
+                'operator': (user or {}).get('username', ''),
+                'ontologyId': properties.get('ontology_id'),
+                'ontologyVersion': properties.get('ontology_version'),
+            }
+            if edit.ontology:
+                payload['ontology'] = edit.ontology
+            try:
+                record_triple_version(
+                    payload, {'graph_edit': changes}, history_path=graph_version_history_path(database),
+                    max_versions=None, commit=tx.commit,
+                )
+            except (OSError, ValueError) as exc:
+                raise ValueError('图谱版本保存失败，请检查历史文件和磁盘空间。') from exc
+    touch_graph(database)
+    return node_id
+
+
+def create_ontology_graph_node(payload: dict[str, Any]) -> dict[str, Any]:
+    name = str(payload.get('name') or '').strip()
+    if not name:
+        raise ValueError('节点名称不能为空。')
+    links = payload.get('relations', [])
+    if not isinstance(links, list) or any(not isinstance(link, dict) for link in links):
+        raise ValueError('关联关系格式无效。')
+
+    database = request_graph_database()
+    ontology_id = payload.get('ontologyId')
+    version = payload.get('ontologyVersion')
+    type_id = payload.get('nodeTypeId')
+    with graph_operation_lock(database):
+        graph = fetch_graph_from_neo4j(materialize_attributes=False)
+        catalog, _ = current_graph_ontology_catalog(graph, read_graph_version_records(database), database)
+        ontology = next((item for item in catalog if item['id'] == ontology_id and item['version'] == version), None)
+        if not ontology:
+            raise ValueError('当前图谱的本体或版本已变更，请刷新后重试。')
+        node_type = next((item for item in ontology['nodeTypes'] if item['id'] == type_id), None)
+        if not node_type:
+            raise ValueError('节点类型不属于当前本体。')
+
+        relation_types = {item['id']: item for item in ontology['relationTypes']}
+        node_label = quote_cypher_identifier(node_type['name'])
+        properties = {
+            'id': 'manual-' + uuid4().hex,
+            'name': name,
+            'source_type': 'manual',
+            'created_from': 'manual_ontology',
+        }
+        if ontology_id != OBSERVED_ONTOLOGY_ID:
+            properties.update(ontology_id=ontology_id, ontology_version=version, ontology_type_id=type_id)
+        properties['searchText'] = build_search_text(properties, node_type['name'])
+
+        def write_node(tx, edit):
+            if ontology_id != OBSERVED_ONTOLOGY_ID:
+                edit.ontology = ontology
+            node_id = tx.run(
+                f'MERGE (node:{node_label} {{id: $id}}) '
+                'ON CREATE SET node += $properties, node.updated_at = datetime() '
+                'RETURN elementId(node) AS id',
+                id=properties['id'], properties=properties,
+            ).single()['id']
+
+            edit.watch(node_id, created=True, relationships=True)
+            seen_links = set()
+            for link in links:
+                relation_id = str(link.get('relationId') or '').strip()
+                related_id = str(link.get('nodeId') or '').strip()
+                direction = link.get('direction')
+                relation = relation_types.get(relation_id)
+                if not related_id or not relation or direction not in ('outgoing', 'incoming'):
+                    raise ValueError('请选择本体定义的关系、方向和关联节点。')
+                own_end, related_end = ('sourceType', 'targetType') if direction == 'outgoing' else ('targetType', 'sourceType')
+                other = tx.run(
+                    'MATCH (other) WHERE elementId(other) = $id '
+                    'RETURN elementId(other) AS id, labels(other)[0] AS label, properties(other) AS props',
+                    id=related_id,
+                ).single()
+                if (
+                    relation[own_end] != type_id
+                    or not other
+                    or graph_node_ontology_type(build_node_view(other), catalog) != (ontology_id, relation[related_end])
+                ):
+                    raise ValueError('关联节点类型或关系方向与本体定义不一致。')
+                link_key = (relation_id, related_id, direction)
+                if link_key in seen_links:
+                    raise ValueError('请移除重复的关联关系。')
+                seen_links.add(link_key)
+
+                source_id, target_id = (node_id, related_id) if direction == 'outgoing' else (related_id, node_id)
+                relation_label = quote_cypher_identifier(relation['name'])
+                written = tx.run(
+                    'MATCH (source) WHERE elementId(source) = $sourceId '
+                    'MATCH (target) WHERE elementId(target) = $targetId '
+                    f'MERGE (source)-[link:{relation_label}]->(target) '
+                    'SET link.created_from = $createdFrom, link.ontology_relation_id = $relationId '
+                    'RETURN count(link) AS count',
+                    sourceId=source_id, targetId=target_id, createdFrom='manual_ontology',
+                    relationId=relation_id if ontology_id != OBSERVED_ONTOLOGY_ID else None,
+                ).single()
+                if not written or written['count'] != 1:
+                    raise ValueError('关联节点已变更，请刷新后重试。')
+            return node_id
+
+        node_id = commit_graph_edit(database, 'create', write_node)
+        return {'nodeId': node_id, 'graph': build_graph_payload()}
+
+
 def create_business_node(payload: dict[str, Any]) -> dict[str, Any]:
+    if 'ontologyId' in payload:
+        return create_ontology_graph_node(payload)
+
     node_kind = str(payload.get('type') or payload.get('nodeType') or '').strip()
     name = str(payload.get('name') or '').strip()
     parent_id = str(payload.get('parentId') or '').strip()
@@ -2568,7 +2914,7 @@ def create_business_node(payload: dict[str, Any]) -> dict[str, Any]:
     if not parent_id:
         raise ValueError('新增节点必须选择所属节点，不能创建孤立节点。')
 
-    with get_driver().session(database=get_database()) as session:
+    def write_legacy(session, edit):
         parent_record = session.run(
             'MATCH (parent) WHERE elementId(parent) = $parentId RETURN elementId(parent) AS id, labels(parent)[0] AS label, properties(parent) AS props',
             parentId=parent_id,
@@ -2598,10 +2944,16 @@ def create_business_node(payload: dict[str, Any]) -> dict[str, Any]:
 
         created_id = ''
         if node_kind == '属性值':
+            edit.watch(parent_id)
             append_fault_property_value(session, parent_id, db_relation, name)
         else:
             node_label_ref = quote_cypher_identifier(node_label)
             relation_ref = quote_cypher_identifier(db_relation)
+            existing = session.run(
+                f'MATCH (node:{node_label_ref} {{key: $key}}) RETURN elementId(node) AS id', key=key,
+            ).single()
+            if existing:
+                edit.watch(existing['id'], relationships=True)
             created = session.run(
                 f'''
                 MATCH (parent)
@@ -2622,64 +2974,135 @@ def create_business_node(payload: dict[str, Any]) -> dict[str, Any]:
                 searchText=build_search_text({'name': name}, node_label),
             ).single()
             created_id = created['id'] if created else ''
+            if not existing:
+                edit.watch(created_id, created=True, relationships=True)
+        return created_id or parent_id
 
-    graph = build_graph_payload()
+    database = request_graph_database()
+    with graph_operation_lock(database):
+        action = 'update' if node_kind == '属性值' else 'create'
+        created_id = commit_graph_edit(database, action, write_legacy)
+        graph = build_graph_payload()
     if node_kind == '属性值':
-        created_id = find_related_attribute_node_id(parent_id, db_relation, graph) or ''
+        created_id = find_related_attribute_node_id(parent_id, RELATION_OPERATION_SPECS[relation_label]['label'], graph) or ''
     return {'nodeId': created_id, 'graph': graph}
 
 
+def editable_node_record(session: Any, node_id: str) -> dict[str, Any]:
+    record = session.run(
+        'MATCH (node) WHERE elementId(node) = $nodeId '
+        'RETURN elementId(node) AS id, labels(node)[0] AS label, properties(node) AS props',
+        nodeId=node_id,
+    ).single()
+    if not record or is_ontology_placeholder_record(dict(record)):
+        raise ValueError('未找到所选节点，请刷新后重试。')
+    return dict(record)
+
+
+def editable_node_attribute_definitions(node: dict[str, Any], database: str) -> list[dict[str, Any]]:
+    versions = read_graph_version_records(database)
+    catalog = []
+    if not (node.get('ontologyId') and isinstance(node.get('ontologyVersion'), int) and node['ontologyVersion'] > 0):
+        graph = fetch_graph_from_neo4j(materialize_attributes=False)
+        catalog, _ = current_graph_ontology_catalog(graph, versions, database)
+    return graph_node_attribute_definitions(node, versions, catalog)
+
+
+def editable_graph_node(node_id: str) -> dict[str, Any]:
+    database = request_graph_database()
+    with graph_operation_lock(database), get_driver().session(database=database) as session:
+        record = editable_node_record(session, node_id)
+        node = build_node_view(record)
+        props = record['props']
+        definitions = editable_node_attribute_definitions(node, database)
+        fields = []
+        for definition in definitions:
+            name = definition['name']
+            key = stored_attribute_property_key(name, props, definitions)
+            value = props.get(key)
+            fields.append({
+                **definition, 'kind': attribute_value_kind(definition['type']),
+                'value': str(value) if type(value) in {int, float} else value if isinstance(value, (str, bool)) else None,
+            })
+        return {'nodeId': node_id, 'name': node['name'], 'attributes': fields}
+
+
+def is_legacy_attribute_value_node(node: dict[str, Any], props: dict[str, Any]) -> bool:
+    return is_attribute_value_node(node) and not props.get('ontology_type_id') and props.get('created_from') != 'manual_ontology'
+
+
 def update_business_node(node_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    name = str(payload.get('name') or '').strip()
-    if not name:
-        raise ValueError('节点名称不能为空。')
+    if not isinstance(payload, dict) or not ('name' in payload or 'attributes' in payload):
+        raise ValueError('请提交需要修改的节点名称或属性。')
+    changes = payload.get('attributes', {})
+    if not isinstance(changes, dict):
+        raise ValueError('属性值必须按属性名称提交。')
+    database = request_graph_database()
 
-    with get_driver().session(database=get_database()) as session:
-        record = session.run(
-            'MATCH (node) WHERE elementId(node) = $nodeId RETURN elementId(node) AS id, labels(node)[0] AS label, properties(node) AS props',
+    def update(tx, edit):
+        record = editable_node_record(tx, node_id)
+        node = build_node_view(record)
+        props = record['props']
+        name = payload.get('name', node['name'])
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError('节点名称不能为空。')
+        name = name.strip()
+        definitions = editable_node_attribute_definitions(node, database) if changes else []
+        patch = attribute_patch(changes, definitions, props)
+        if name == node['name'] and all(
+            type(props.get(key)) is type(value) and props.get(key) == value for key, value in patch.items()
+        ):
+            return node_id
+        edit.watch(node_id)
+        if name != node['name'] and is_legacy_attribute_value_node(node, props):
+            old_values = normalize_property_values(props.get('value_list') or node['name'])
+            new_values = parse_property_value_input(name)
+            replace_attribute_value_in_parent_properties(tx, node_id, old_values, new_values, edit)
+            if 'value_list' in props:
+                patch['value_list'] = new_values
+        patch['name'] = name
+        patch['searchText'] = build_search_text({**props, **patch}, str(record['label'] or ''))
+        # Old table imports could store a declared attribute as the unprefixed timestamp key.
+        keep_legacy_timestamp = (
+            bool(props.get('ontology_type_id')) and props.get('source_type') == 'table'
+            and type(props.get('updated_at')) in {str, int, float, bool} and 'updated_at' not in patch
+        )
+        updated = tx.run(
+            'MATCH (node) WHERE elementId(node) = $nodeId SET node += $patch '
+            'SET node.updated_at = CASE WHEN $keepLegacyTimestamp THEN node.updated_at ELSE datetime() END '
+            'RETURN elementId(node) AS id',
             nodeId=node_id,
+            patch=patch,
+            keepLegacyTimestamp=keep_legacy_timestamp,
         ).single()
-        if not record:
-            raise ValueError('未找到需要修改的节点。')
-        node = build_node_view(dict(record))
-        old_name = str(node.get('name') or '').strip()
-        if is_attribute_value_node(node):
-            replace_attribute_value_in_parent_properties(session, node_id, old_name, name)
-        session.run(
-            '''
-            MATCH (node)
-            WHERE elementId(node) = $nodeId
-            SET node.name = $name,
-                node.searchText = $searchText,
-                node.updated_at = datetime()
-            ''',
-            nodeId=node_id,
-            name=name,
-            searchText=build_search_text(
-                {**(dict(record).get('props') or {}), 'name': name},
-                str(dict(record).get('label') or ''),
-            ),
-        ).consume()
+        if not updated:
+            raise ValueError('未找到需要修改的节点，请刷新后重试。')
+        return node_id
 
-    return {'nodeId': node_id, 'graph': build_graph_payload()}
+    with graph_operation_lock(database):
+        commit_graph_edit(database, 'update', update)
+        return {'nodeId': node_id, 'graph': build_graph_payload()}
 
 
 def delete_business_node(node_id: str) -> dict[str, Any]:
-    with get_driver().session(database=get_database()) as session:
-        record = session.run(
-            'MATCH (node) WHERE elementId(node) = $nodeId RETURN elementId(node) AS id, labels(node)[0] AS label, properties(node) AS props',
-            nodeId=node_id,
-        ).single()
-        if not record:
-            raise ValueError('未找到需要删除的节点。')
-        node = build_node_view(dict(record))
-        if not (is_attribute_value_node(node) or is_phenomenon_node(node)):
-            raise ValueError('该节点类型只支持修改，不支持删除。')
-        if is_attribute_value_node(node):
-            remove_attribute_value_from_parent_properties(session, node_id, str(node.get('name') or '').strip())
-        session.run('MATCH (node) WHERE elementId(node) = $nodeId DETACH DELETE node', nodeId=node_id).consume()
+    database = request_graph_database()
 
-    return {'nodeId': node_id, 'graph': build_graph_payload()}
+    def delete(tx, edit):
+        record = editable_node_record(tx, node_id)
+        edit.watch(node_id, relationships=True)
+        node = build_node_view(record)
+        props = record['props']
+        if is_legacy_attribute_value_node(node, props):
+            values = normalize_property_values(props.get('value_list') or node['name'])
+            replace_attribute_value_in_parent_properties(tx, node_id, values, [], edit)
+        summary = tx.run('MATCH (node) WHERE elementId(node) = $nodeId DETACH DELETE node', nodeId=node_id).consume()
+        if not summary.counters.nodes_deleted:
+            raise ValueError('未找到需要删除的节点，请刷新后重试。')
+        return node_id
+
+    with graph_operation_lock(database):
+        commit_graph_edit(database, 'delete', delete)
+        return {'nodeId': node_id, 'graph': build_graph_payload()}
 
 
 def phenomenon_label_for_parent(parent_level: str) -> str:
@@ -2709,10 +3132,6 @@ def is_attribute_value_node(node: dict[str, Any]) -> bool:
         level in {'属性', '属性值', *ATTRIBUTE_PROPERTY_NAMES}
         or label in {'Attribute', 'ATTRIBUTE', '属性', '属性值', *ATTRIBUTE_PROPERTY_NAMES}
     )
-
-
-def is_phenomenon_node(node: dict[str, Any]) -> bool:
-    return '故障现象' in str(node.get('level') or '') or '故障现象' in str(node.get('label') or '')
 
 
 def normalize_property_values(value: Any) -> list[str]:
@@ -2777,22 +3196,19 @@ def attribute_parent_records(session: Any, node_id: str) -> list[dict[str, Any]]
     ).data()
 
 
-def replace_attribute_value_in_parent_properties(session: Any, node_id: str, old_value: str, new_value: str) -> None:
+def replace_attribute_value_in_parent_properties(session, node_id, old_values, new_values, edit):
     for record in attribute_parent_records(session, node_id):
         relation = normalize_relation_type(record.get('relation', ''))
         property_name = RELATION_LABELS.get(relation, record.get('relation', ''))
         if property_name not in ATTRIBUTE_PROPERTY_NAMES:
             continue
-        set_fault_property_values(session, record['faultId'], property_name, parse_property_value_input(new_value))
-
-
-def remove_attribute_value_from_parent_properties(session: Any, node_id: str, value: str) -> None:
-    for record in attribute_parent_records(session, node_id):
-        relation = normalize_relation_type(record.get('relation', ''))
-        property_name = RELATION_LABELS.get(relation, record.get('relation', ''))
-        if property_name not in ATTRIBUTE_PROPERTY_NAMES:
-            continue
-        set_fault_property_values(session, record['faultId'], property_name, [])
+        values = normalize_property_values(record['props'].get(property_name))
+        removed = old_values
+        if len(old_values) == 1 and old_values[0] not in values:
+            removed = parse_property_value_input(old_values[0])
+        remaining = [value for value in values if value not in removed]
+        edit.watch(record['faultId'])
+        set_fault_property_values(session, record['faultId'], property_name, normalize_property_values([*remaining, *new_values]))
 
 
 def layout_position(label: str, name: str) -> tuple[float, float]:
@@ -3770,14 +4186,16 @@ def get_llm_trace() -> dict[str, Any]:
 
 
 def log_query_backend_strategy(query_text: str, best_node: dict[str, Any] | None = None) -> None:
+    exact = bool(best_node and best_node.get('rankSource') == 'exact-name')
+    strategy = 'exact-name' if exact else f'fulltext+keyword+fuzzy index={FAULT_SEARCH_INDEX_NAME}'
     best_name = best_node.get('name', '') if best_node else ''
     best_score = top_match_score(query_text, best_node) if best_node else ''
     index_score = best_node.get('indexScore', '') if best_node else ''
     keyword_score = best_node.get('keywordMatchScore', '') if best_node else ''
     fuzzy_score = best_node.get('fuzzyMatchScore', '') if best_node else ''
     print(
-        f"[FaultQuery] query={query_text!r} strategy=fulltext+keyword+fuzzy "
-        f"index={FAULT_SEARCH_INDEX_NAME} best={best_name!r} score={best_score} "
+        f"[FaultQuery] query={query_text!r} strategy={strategy} "
+        f"best={best_name!r} score={best_score} "
         f"indexScore={index_score} keywordScore={keyword_score} fuzzyScore={fuzzy_score}",
         flush=True,
     )
@@ -3795,7 +4213,7 @@ def log_runtime_config() -> None:
         f"offline={offline_enabled()} "
         f"LLM={llm_state} model={get_llm_model()} base={get_llm_base_url()} "
         f"BERT={bert_source or 'not found'} "
-        f"Neo4j={get_neo4j_uri()} database={get_database() or 'neo4j'}",
+        f"database={get_database() or '(no graph selected)'}",
         flush=True,
     )
     print(
@@ -3807,6 +4225,8 @@ def log_runtime_config() -> None:
         f"persistentSecret={bool(os.environ.get('AUTH_SECRET_KEY', '').strip())}",
         flush=True,
     )
+    if not get_database():
+        return
     try:
         started = time.perf_counter()
         ensure_fault_search_index()
@@ -3953,14 +4373,14 @@ def load_local_env() -> None:
 
 
 def build_top_matches(query_text: str, ranked: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    matches = ranked[:5]
+    matches = sorted(ranked, key=lambda item: -top_match_confidence(query_text, item))[:FAULT_TOP_MATCH_LIMIT]
     if not matches:
         return []
 
     top_matches: list[dict[str, Any]] = []
     for index, item in enumerate(matches, start=1):
         score = top_match_score(query_text, item)
-        top_matches.append({
+        match = {
             'rank': index,
             'id': item['id'],
             'name': item['name'],
@@ -3969,7 +4389,15 @@ def build_top_matches(query_text: str, ranked: list[dict[str, Any]]) -> list[dic
             'score': score,
             'confidence': top_match_confidence(query_text, item),
             'matchedKeywords': matched_terms(query_text, item),
-        })
+        }
+        if item.get('rankSource') == 'exact-name':
+            match['ranking'] = {'method': 'exact-name'}
+        elif all(field in item for field, _direction in FAULT_CHAIN_RANK_CRITERIA):
+            match['ranking'] = {
+                'method': 'fault-chain',
+                **{field: item[field] for field, _direction in FAULT_CHAIN_RANK_CRITERIA},
+            }
+        top_matches.append(match)
     return top_matches
 
 
@@ -4245,7 +4673,7 @@ def conclusion_display_name(node: dict[str, Any] | None, fallback: str = '') -> 
 def conclusion_sentence(
     focus_node: dict[str, Any],
     current_fault: dict[str, Any],
-    cause: dict[str, Any] | None,
+    causes: list[dict[str, Any]],
     phenomenon: dict[str, Any] | None,
     effect: dict[str, Any] | None,
 ) -> str:
@@ -4253,12 +4681,17 @@ def conclusion_sentence(
     focus_name = conclusion_display_name(focus_node, '当前对象')
     current_name = conclusion_display_name(current_fault, '当前故障')
     has_leading_clause = False
-    if cause:
-        cause_name = conclusion_display_name(cause, '前置故障')
+    if causes:
+        cause_names = list(dict.fromkeys(
+            conclusion_display_name(cause, '前置故障') for cause in causes
+        ))
+        cause_text = '、'.join(f'“{name}”' for name in cause_names)
+        if len(cause_names) > 1:
+            cause_text += '等'
         if focus_role == 'entity':
-            text = f'“{cause_name}”导致了“{focus_name}”的“{current_name}”故障'
+            text = f'{cause_text}导致了“{focus_name}”的“{current_name}”故障'
         else:
-            text = f'“{cause_name}”导致了“{current_name}”故障'
+            text = f'{cause_text}导致了“{current_name}”故障'
         has_leading_clause = True
     elif focus_role == 'entity':
         text = f'“{focus_name}”可能发生“{current_name}”故障'
@@ -4274,7 +4707,7 @@ def conclusion_sentence(
         effect_name = conclusion_display_name(effect, '后续故障')
         connector = '，后续可能导致' if has_leading_clause else '后续可能导致'
         text += f'{connector}“{effect_name}”'
-    elif not cause and not phenomenon and focus_role != 'entity':
+    elif not causes and not phenomenon and focus_role != 'entity':
         text = f'查询命中“{current_name}”故障，当前图谱中未发现明确的前后级因果关系'
     return text.rstrip('。') + '。'
 
@@ -4289,6 +4722,33 @@ def build_fault_chain_conclusion(
     node_map = {str(node.get('id') or ''): node for node in nodes if node.get('id')}
     focus_id = str(focus_node.get('id') or '')
     focus = node_map.get(focus_id, focus_node)
+
+    if semantic_role_for_node(focus) == 'entity':
+        direct_fault_ids = [
+            str(node_id)
+            for node_id in chain.get('directFaultNodeIds', [])
+            if str(node_id) in node_map
+        ]
+        direct_faults = [node_map[node_id] for node_id in direct_fault_ids]
+        if not direct_faults:
+            direct_faults = [
+                node
+                for node_id, node in node_map.items()
+                if node_id != focus_id and semantic_role_for_node(node) == 'fault_mode'
+            ]
+        names = list(dict.fromkeys(
+            conclusion_display_name(node) for node in direct_faults if conclusion_display_name(node)
+        ))
+        if names:
+            return {
+                'text': f'“{conclusion_display_name(focus, "当前实体")}”直接关联的故障模式包括：'
+                        + '、'.join(f'“{name}”' for name in names) + '。',
+                'method': '规则',
+            }
+        return {
+            'text': f'查询命中“{conclusion_display_name(focus, "当前实体")}”，当前图谱中未发现直接关联的故障模式。',
+            'method': '规则',
+        }
 
     primary_id = str(chain.get('primaryFaultNodeId') or '')
     primary_chain_ids = [
@@ -4343,8 +4803,6 @@ def build_fault_chain_conclusion(
         conclusion_stage_rank(item),
         str(item.get('name') or ''),
     ))
-    cause = causes[0] if causes else None
-
     effect = None
     if len(primary_chain_ids) > 1:
         effect = node_map.get(primary_chain_ids[-1])
@@ -4361,7 +4819,7 @@ def build_fault_chain_conclusion(
                 break
 
     return {
-        'text': conclusion_sentence(focus, current_fault, cause, phenomenon, effect),
+        'text': conclusion_sentence(focus, current_fault, causes, phenomenon, effect),
         'method': '规则',
     }
 
@@ -4465,5 +4923,6 @@ app = create_app()
 
 if __name__ == '__main__':
     debug_enabled = os.environ.get('FLASK_DEBUG', '').strip().lower() in {'1', 'true', 'yes', 'on'}
+    flask_port = int(os.environ.get('FLASK_PORT', '5001'))
     log_runtime_config()
-    app.run(host='0.0.0.0', port=5000, debug=debug_enabled, use_reloader=debug_enabled)
+    app.run(host='0.0.0.0', port=flask_port, debug=debug_enabled, use_reloader=debug_enabled)
