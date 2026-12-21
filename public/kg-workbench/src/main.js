@@ -1,4 +1,4 @@
-import { createApp } from './app.js?v=20261219-compare';
+import { createApp } from './app.js?v=20261219-progress';
 
 const params = new URLSearchParams(window.location.search);
 

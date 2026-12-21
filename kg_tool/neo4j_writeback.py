@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from kg_tool.models import Edge
+from kg_tool.progress import report_work
 from kg_tool.neo4j_graph import Neo4jConfig, _import_driver, snapshot_properties
 
 
@@ -108,8 +109,11 @@ def _write_similar_edges(
                                "name_zh": spec["zh"], "display_name": spec["zh"]},
             })
     changes = []
+    report_work(0, len(rows), '条关系')
     for row, change in zip(rows, write_relationship_rows(session, "相似", rows, link=True), strict=True):
         changes.append({**change, "source_element_id": row["source"], "target_element_id": row["target"]})
+        if len(changes) % WRITE_BATCH_SIZE == 0 or len(changes) == len(rows):
+            report_work(len(changes), len(rows), '条关系')
     return len(changes), {"相似": len(changes)} if changes else {}, changes
 
 

@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 
 from kg_tool.graphsage import GraphSAGEConfig, train_graphsage_embeddings
-from kg_tool.progress import report_stage
+from kg_tool.progress import report_stage, tracked
 from kg_tool.ml_text import build_node_texts, get_bert_text_encoder
 from kg_tool.models import Edge, Graph, Node
 
@@ -1040,9 +1040,8 @@ def connect_graph_with_ml(
 
     report_stage("linkMatch")
     candidates = _semantic_candidates(working, bert_embeddings, initial_cache, config, active_focus_node_ids)
-    for node_id in _linkable_node_ids(initial_cache):
-        if node_id not in candidates:
-            continue
+    queries = [key for key in _linkable_node_ids(initial_cache) if key in candidates]
+    for node_id in tracked(queries, '个节点'):
         node = working.nodes[node_id]
         for candidate in _recall_candidates(working, node, bert_embeddings, initial_cache, config, candidates[node_id]):
             if candidate.id not in working.nodes:

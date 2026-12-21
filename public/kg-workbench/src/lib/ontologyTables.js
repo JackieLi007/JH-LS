@@ -1,4 +1,4 @@
-import { buildStatusText } from './graphBuild.js';
+import { buildStatusText, completedProgress, progressMarkup } from './graphBuild.js?v=20261219-progress';
 
 const escape = (value = '') => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
@@ -69,8 +69,9 @@ export function confirmationPayload(preview) {
 const options = (items, selected, empty = '请选择') => `<option value="">${escape(empty)}</option>`
   + items.map((item) => `<option value="${escape(item.id)}" ${item.id === selected ? 'selected' : ''}>${escape(item.label)}</option>`).join('');
 
-export function mappingMarkup(previews, { disabled = false, completed = false, linkKnowledge = true, step = '' } = {}) {
+export function mappingMarkup(previews, { disabled = false, completed = false, linkKnowledge = true, progress = null } = {}) {
   if (!previews.length) return '';
+  const step = progress?.step;
   return `<section class="panel ontology-mapping" aria-label="表头映射确认">
     <div class="panel__header"><div><p class="panel__eyebrow">${step ? '正在处理' : completed ? '已确认并执行' : '等待用户确认'}</p><h3>表头与本体映射</h3></div>
     <button class="secondary-btn" id="table-reuse-mappings" ${disabled || completed ? 'disabled' : ''}>复用首个文件的同名列映射</button></div>
@@ -116,7 +117,7 @@ export function mappingMarkup(previews, { disabled = false, completed = false, l
         ${preview.extractionResult ? `<p class="knowledge-linking__result" role="status">${escape(buildStatusText(preview.extractionResult))}</p>` : ''}
       </article>`;
     }).join('')}
-    ${step ? `<p class="knowledge-linking__result" id="extraction-step" role="status">${escape(step)}</p>` : ''}
+    ${progressMarkup(progress || (completed && completedProgress(previews.map(p => p.extractionResult))), escape)}
     <div class="toolbar-actions"><button class="primary-btn" id="table-confirm-extract" ${disabled || completed || previews.some((item) => item.settingsDirty) ? 'disabled' : ''}>${disabled ? '正在处理…' : completed ? '本次抽取已完成' : '确认并抽取入库'}</button>
     ${completed || step ? '' : `<span>${linkKnowledge ? '确认后入图并自动建立“相似”关系。' : '确认后仅将抽取结果入图，跳过知识连接。'}</span>`}</div>
   </section>`;

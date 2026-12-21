@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 from xml.sax.saxutils import escape as xml_escape
 
 from backend.offline_config import configure_offline_environment, offline_enabled, url_allowed_in_offline
+from backend.system_log import log
 
 configure_offline_environment()
 
@@ -313,15 +314,18 @@ JSON 字段要求：
         with urlopen(request, timeout=120) as response:
             data = json.loads(response.read().decode('utf-8'))
     except HTTPError as exc:
+        log.warning('image.model_http_error', exc_info=True, extra={'details': {'status': exc.code}})
         body = exc.read().decode('utf-8', errors='replace')
         return None, f'视觉大模型接口返回错误：{exc.code} {body[:300]}'
     except (URLError, TimeoutError, json.JSONDecodeError) as exc:
+        log.warning('image.model_unavailable', exc_info=True)
         return None, f'视觉大模型调用失败：{exc}'
 
     content_text = data.get('choices', [{}])[0].get('message', {}).get('content', '')
     try:
         return _extract_json_object(content_text), ''
     except (json.JSONDecodeError, TypeError) as exc:
+        log.warning('image.model_invalid_result', exc_info=True)
         fallback_payload = _fallback_extract_from_text(file_name, content_text)
         if fallback_payload.get('technicalRequirements') or fallback_payload.get('ocrText'):
             return fallback_payload, f'视觉大模型返回非严格 JSON，已自动从原文提取技术要求：{exc}'

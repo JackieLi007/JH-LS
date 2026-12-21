@@ -1,8 +1,8 @@
-﻿import { requestJson } from './api/client.js?v=20261217-steps';
+﻿import { requestJson } from './api/client.js?v=20261219-progress';
 import { sourceMeta } from './config/sourceMeta.js';
 import { state } from './state/store.js';
-import { buildStatusText, graphBuildError, stageText } from './lib/graphBuild.js?v=20261217-steps';
-import { mappingMarkup, refreshBindings, confirmationPayload } from './lib/ontologyTables.js?v=20261217-steps';
+import { buildStatusText, completedProgress, graphBuildError, importProgress, progressMarkup } from './lib/graphBuild.js?v=20261219-progress';
+import { mappingMarkup, refreshBindings, confirmationPayload } from './lib/ontologyTables.js?v=20261219-progress';
 import { bindVersionComparison } from './lib/versionCompare.js';
 
 const T = {
@@ -89,7 +89,7 @@ const baseState = {
     lastRollback: null,
   },
   loading: false,
-  extractionStep: '',
+  importProgress: null,
   ontologies: [],
   ontologyId: '',
   ontologiesLoading: false,
@@ -222,10 +222,28 @@ export function createApp(root, options = {}) {
     };
   };
   const requestGraphJson = (path, options = {}) => requestJson(path, graphRequestOptions(options));
-  const showStep = (stage, fileName = '') => {
-    state.extractionStep = stageText(stage, fileName);
+  const importHeaders = () => {
+    const bytes = window.crypto?.getRandomValues?.(new Uint8Array(16));
+    return bytes ? { 'X-Import-ID': Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('') } : {};
+  };
+  const showImportError = (message, headers) => {
+    const id = headers?.['X-Import-ID'];
+    window.alert(message + (id ? '\n\n日志编号：' + id : ''));
+  };
+  const showStep = (stage, event = {}, file = {}) => {
+    const progress = importProgress(stage, event, { linkKnowledge: state.linkKnowledge, ...file });
+    if (progress.percent != null) progress.percent = Math.max(state.importProgress?.percent || 0, progress.percent);
+    state.importProgress = progress;
     const label = root.querySelector('#extraction-step');
-    if (label) label.textContent = state.extractionStep;
+    if (label && label.textContent !== progress.step) label.textContent = progress.step;
+    const detail = root.querySelector('#extraction-detail');
+    if (detail) detail.textContent = progress.detail;
+    const bar = root.querySelector('#extraction-progress');
+    const percent = root.querySelector('#extraction-percent');
+    if (bar && percent && progress.percent != null) {
+      bar.value = progress.percent;
+      percent.textContent = '约 ' + progress.percent + '%';
+    }
   };
   const graphOptionMarkup = () => state.graphs.map((item) => `<option value="${escapeHtml(item.database)}" ${item.database === state.selectedGraphDatabase ? 'selected' : ''}>${escapeHtml(item.name)}${item.available === false ? '（不可用）' : ''}</option>`).join('');
   const graphPickerMarkup = ({ allowCreate = false, compact = false } = {}) => {
@@ -518,12 +536,12 @@ export function createApp(root, options = {}) {
                 : '本次只写入抽取的节点和关系，保留图谱中已有的“相似”关系。'}</span>
             </div>
             ${uploadPanel}
-            ${state.extractionStep && state.sourceType !== 'table' ? `<p class="knowledge-linking__result" id="extraction-step" role="status">${escapeHtml(state.extractionStep)}</p>` : ''}
-            ${result && !state.extractionStep && state.sourceType !== 'table' ? `<p class="knowledge-linking__result" role="status">${escapeHtml(buildStatusText(result))}</p>` : ''}
+            ${state.sourceType !== 'table' || state.importProgress?.preview ? progressMarkup(state.importProgress || completedProgress([result]), escapeHtml) : ''}
+            ${result && !state.importProgress && state.sourceType !== 'table' ? `<p class="knowledge-linking__result" role="status">${escapeHtml(buildStatusText(result))}</p>` : ''}
           </section>
         </div>
       </section>
-      ${state.sourceType === 'table' ? mappingMarkup(state.tablePreviews, { disabled: state.loading, completed: state.tableCompleted, linkKnowledge: state.linkKnowledge, step: state.extractionStep }) : ''}
+      ${state.sourceType === 'table' ? mappingMarkup(state.tablePreviews, { disabled: state.loading, completed: state.tableCompleted, linkKnowledge: state.linkKnowledge, progress: state.importProgress?.preview ? null : state.importProgress }) : ''}
       ${!isImage && hasGeneratedContent ? `<section class="extract-grid extract-grid--separated">
         <section class="panel">
           <div class="panel__header panel__header--compact"><div><p class="panel__eyebrow">${T.pageExtract}</p><h3>抽取统计</h3></div></div>
@@ -704,12 +722,16 @@ export function createApp(root, options = {}) {
     const files = [state.selectedFile, ...(state.extraTableFiles || [])].filter(Boolean);
     const previous = state.tablePreviews;
     if (fileIndex === null) state.tablePreviews = [];
+    const count = fileIndex === null ? files.length : 1;
+    const headers = importHeaders();
+    state.importProgress = importProgress('preview', {}, { count, fileName: files[0].name });
     render();
     try {
       // Resolve one ontology version for the whole batch, even if it is edited during preview.
       let version = fileIndex === null ? null : previous[fileIndex]?.ontology.version;
       for (let index = 0; index < files.length; index++) {
         if (fileIndex !== null && index !== fileIndex) continue;
+        showStep('preview', {}, { count, index: fileIndex === null ? index : 0, fileName: files[index].name });
         const settings = previous[index];
         const form = new FormData();
         form.append('sourceType', 'table');
@@ -723,7 +745,7 @@ export function createApp(root, options = {}) {
         }
         let preview;
         try {
-          preview = await requestGraphJson('/api/parse-preview', { method: 'POST', body: form });
+          preview = await requestGraphJson('/api/parse-preview', { method: 'POST', body: form, headers });
         } catch (error) {
           throw new Error(`${files[index].name}：${error.message}`);
         }
@@ -732,8 +754,9 @@ export function createApp(root, options = {}) {
         state.tablePreviews[index] = preview;
       }
     } catch (error) {
-      window.alert('表头识别失败：' + error.message);
+      showImportError('表头识别失败：' + error.message, headers);
     } finally {
+      state.importProgress = null;
       state.loading = false;
       render();
     }
@@ -744,19 +767,24 @@ export function createApp(root, options = {}) {
     const linkKnowledge = state.linkKnowledge;
     const files = [state.selectedFile, ...(state.extraTableFiles || [])].filter(Boolean);
     const errors = [];
+    let headers;
     try {
       if (!files.length || state.tablePreviews.length !== files.length || state.tablePreviews.some((item) => item.settingsDirty)) {
         throw new Error('请先为全部文件识别表头并确认映射。');
       }
       const payloads = state.tablePreviews.map(confirmationPayload);
+      const pending = files.map((file, index) => ({ file, index })).filter(({ index }) =>
+        !['ok', 'skipped'].includes(state.tablePreviews[index].extractionResult?.kgBuild?.status));
+      headers = importHeaders();
       state.loading = true;
-      state.extractionStep = stageText('submit');
+      state.importProgress = importProgress('submit', {}, { count: pending.length || 1, fileName: pending[0]?.file.name });
       render();
-      root.querySelector('#extraction-step')?.scrollIntoView?.({ block: 'nearest' });
-      for (const [index, file] of files.entries()) {
+      root.querySelector('.import-progress')?.scrollIntoView?.({ block: 'nearest' });
+      for (const [position, { index, file }] of pending.entries()) {
         const preview = state.tablePreviews[index];
-        if (['ok', 'skipped'].includes(preview.extractionResult?.kgBuild?.status)) continue;
-        const onStage = stage => showStep(stage, files.length > 1 ? file.name : '');
+        const onStage = (stage, event) => showStep(stage, event, {
+          index: position, count: pending.length, fileName: file.name, linkKnowledge,
+        });
         onStage('submit');
         const form = new FormData();
         form.append('sourceType', 'table');
@@ -767,7 +795,7 @@ export function createApp(root, options = {}) {
         form.append('mappings', JSON.stringify(payloads[index].mappings));
         form.append('relationMappings', JSON.stringify(payloads[index].relationMappings));
         try {
-          const result = await requestGraphJson('/api/extract', { method: 'POST', body: form, onStage });
+          const result = await requestGraphJson('/api/extract', { method: 'POST', body: form, onStage, headers });
           if (result.error) throw new Error(result.error);
           preview.extractionResult = result;
           const error = graphBuildError(result.kgBuild);
@@ -786,29 +814,30 @@ export function createApp(root, options = {}) {
     } catch (error) {
       errors.push(error.message);
     } finally {
-      state.extractionStep = '';
+      state.importProgress = null;
       state.loading = false;
       render();
     }
-    if (errors.length) window.alert('表格抽取或入库失败\n\n' + errors.join('\n\n'));
+    if (errors.length) showImportError('表格导入遇到问题\n\n' + errors.join('\n\n'), headers);
   };
 
   const runExtraction = async () => {
     if (state.loading || state.graphCreating || !selectedGraph() || !state.selectedFile) return;
     if (state.sourceType === 'table') return runConfirmedTables();
     const linkKnowledge = state.linkKnowledge;
+    const headers = importHeaders();
     state.loading = true;
-    state.extractionStep = stageText('submit');
+    state.importProgress = importProgress('submit', {}, { linkKnowledge });
     state.extractionResult = null;
     render();
-    root.querySelector('#extraction-step')?.scrollIntoView?.({ block: 'nearest' });
+    root.querySelector('.import-progress')?.scrollIntoView?.({ block: 'nearest' });
     let errorMessage = '';
     try {
       const form = new FormData();
       form.append('sourceType', state.sourceType);
       form.append('linkKnowledge', String(linkKnowledge));
       form.append('file', state.selectedFile);
-      const result = await requestGraphJson('/api/extract', { method: 'POST', body: form, onStage: showStep });
+      const result = await requestGraphJson('/api/extract', { method: 'POST', body: form, onStage: showStep, headers });
       if (result.error) throw new Error(result.error);
       state.extractionResult = result;
       if (shouldBuildKgFromExtraction(result)) {
@@ -816,6 +845,7 @@ export function createApp(root, options = {}) {
           showStep('prepare');
           result.kgBuild = await requestGraphJson('/api/kg/build', {
             onStage: showStep,
+            headers,
             method: 'POST',
             body: JSON.stringify({ extractionResult: result, recordVersion: true, linkKnowledge }),
           });
@@ -831,11 +861,11 @@ export function createApp(root, options = {}) {
     } catch (error) {
       errorMessage = '知识抽取失败：' + error.message;
     } finally {
-      state.extractionStep = '';
+      state.importProgress = null;
       state.loading = false;
       render();
     }
-    if (errorMessage) window.alert(errorMessage);
+    if (errorMessage) showImportError(errorMessage, headers);
   };
 
   const fetchKgVersions = async (append = false) => {

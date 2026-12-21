@@ -202,7 +202,8 @@ class LinkPerformanceTest(unittest.TestCase):
                 self.assertEqual(actual, [ids[i] for i in order])
 
     def test_failed_link_is_not_reported_as_zero_matches(self):
-        with (patch.object(pipeline, 'upsert_triples_to_neo4j', return_value={'touched_node_ids': ['new']}),
+        with (self.assertLogs('jh.pipeline', level='ERROR') as errors,
+              patch.object(pipeline, 'upsert_triples_to_neo4j', return_value={'touched_node_ids': ['new']}),
               patch.object(pipeline, 'load_graph_from_neo4j', return_value=Graph()),
               patch.object(ml_linking, 'connect_graph_with_ml', side_effect=RuntimeError('model unavailable')) as link,
               patch.object(pipeline, 'write_link_results_to_neo4j') as write):
@@ -210,4 +211,5 @@ class LinkPerformanceTest(unittest.TestCase):
         self.assertEqual(link.call_args.kwargs['focus_node_ids'], {'new'})
         self.assertEqual(result['linking']['status'], 'failed')
         self.assertEqual(result['postprocess']['error'], 'model unavailable')
+        self.assertEqual(errors.records[0].getMessage(), 'import.postprocess_failed')
         write.assert_not_called()

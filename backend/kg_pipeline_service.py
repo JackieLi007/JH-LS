@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from kg_tool.progress import report_stage
+from backend.system_log import log
 from backend.graph_registry import (
     create_registered_graph,
     delete_registered_graph,
@@ -442,6 +443,7 @@ def build_kg_from_extraction_result(
     payload = normalize_extraction_result_to_triple_payload(extraction_result)
     payload['linkKnowledge'] = link_knowledge
     if not payload.get('triples') and not payload.get('entities'):
+        log.info('import.no_data')
         return {
             'status': 'skipped',
             'reason': '没有可写入知识图谱的节点或关系。',
@@ -472,6 +474,14 @@ def build_kg_from_extraction_result(
             link_knowledge=link_knowledge,
         )
         touch_graph(database)
+    write = summary['write']
+    linking = summary.get('linking') or {}
+    log.info('import.finished', extra={'details': {
+        'outcome': 'partial' if summary.get('postprocess') else 'ok',
+        'nodes_created': write.get('created_nodes'), 'relationships_created': write.get('created_relationships'),
+        'link_status': linking.get('status'), 'links_created': (linking.get('writeback') or {}).get('created_relationships'),
+        'version': (write.get('version') or {}).get('versionLabel'),
+    }})
     return {
         'status': 'ok',
         'graphDatabase': database,
@@ -492,6 +502,7 @@ def build_kg_from_extraction_result_safe(
     try:
         return build_kg_from_extraction_result(extraction_result, **kwargs)
     except Exception as exc:
+        log.exception('import.build_failed')
         try:
             payload_counts = _payload_counts(normalize_extraction_result_to_triple_payload(extraction_result))
         except Exception:
@@ -639,6 +650,10 @@ def rollback_latest_kg_version(
         )
         if summary.get('rollback', {}).get('rolled_back'):
             touch_graph(database)
+        log.info('version.rollback_finished', extra={'details': {
+            'rolled_back': bool(summary.get('rollback', {}).get('rolled_back')),
+            'index_failed': bool(summary.get('postprocess')),
+        }})
         history = list_kg_versions(graph_database=database)
     return {
         'status': 'ok',
@@ -727,9 +742,13 @@ def _save_kg_version_as_new_graph(source: str, requested_version: str, requested
                 'artifactDir': str(graph_index_dir(target_database)),
             }
         except Exception as exc:
+            log.exception('version.save_as_index_failed', extra={'details': {'target_graph': target_database}})
             index_summary = {'status': 'skipped', 'error': str(exc)}
 
         touch_graph(target_database)
+        log.info('version.saved_as', extra={'details': {
+            'target_graph': target_database, 'versions': len(selected_versions), 'index': index_summary['status'],
+        }})
         return {
             'status': 'ok',
             'message': '历史版本已另存为新图谱。',
@@ -749,5 +768,5 @@ def _save_kg_version_as_new_graph(source: str, requested_version: str, requested
         try:
             delete_registered_graph(target_database)
         except Exception:
-            pass
+            log.exception('version.cleanup_failed', extra={'details': {'target_graph': target_database}})
         raise

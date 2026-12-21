@@ -7,6 +7,7 @@ from flask import Flask, jsonify, request
 from kg_tool.progress import report_stage
 from kg_tool.versioning import VersionHistoryConflict
 from backend.extraction_progress import stream_stages
+from backend.system_log import log
 from backend.version_compare import compare_kg_versions
 
 from backend.demo_data import (
@@ -78,12 +79,14 @@ def register_fknow_routes(app: Flask) -> None:
                 try:
                     return jsonify(get_document_parse_configuration(primary_file.filename, primary_file.read()))
                 except Exception as exc:
+                    log.exception('preview.document_failed')
                     return jsonify({'error': str(exc)}), 400
 
             if source_type == 'image':
                 try:
                     return jsonify(get_image_parse_configuration(primary_file.filename, primary_file.read()))
                 except Exception as exc:
+                    log.exception('preview.image_failed')
                     return jsonify({'error': str(exc)}), 400
 
             if source_type == 'table':
@@ -97,6 +100,7 @@ def register_fknow_routes(app: Flask) -> None:
                         header_depth=request.form.get('headerDepth', 1),
                     ))
                 except Exception as exc:
+                    log.exception('preview.table_failed')
                     return jsonify({'error': str(exc)}), 400
 
         payload = request.get_json(silent=True) or {}
@@ -137,6 +141,10 @@ def register_fknow_routes(app: Flask) -> None:
     @stream_stages
     def extract_uploaded(file_name, content, payload, link_knowledge):
         source_type = payload.get('sourceType', 'document')
+        log.info('import.started', extra={'details': {
+            'source': source_type if source_type in ('table', 'document', 'image') else 'unknown',
+            'bytes': len(content), 'link_knowledge': link_knowledge,
+        }})
         try:
             if source_type == 'document':
                 report_stage('document')
@@ -168,6 +176,7 @@ def register_fknow_routes(app: Flask) -> None:
                     save_result(result_path, result)
                 return jsonify(result)
         except Exception as exc:
+            log.exception('import.extraction_failed')
             return jsonify({'error': str(exc)}), 400
 
     @app.route('/api/kg/build', methods=['POST', 'OPTIONS'])
@@ -233,6 +242,7 @@ def register_fknow_routes(app: Flask) -> None:
         except VersionHistoryConflict as exc:
             return jsonify(status='failed', error=str(exc)), 409
         except Exception as exc:
+            log.exception('version.rollback_failed')
             return jsonify({'status': 'failed', 'error': str(exc)}), 500
 
     @app.route('/api/kg/versions/save-as', methods=['POST', 'OPTIONS'])
@@ -248,4 +258,5 @@ def register_fknow_routes(app: Flask) -> None:
         except ValueError as exc:
             return jsonify({'status': 'failed', 'error': str(exc), 'message': str(exc)}), 400
         except Exception as exc:
+            log.exception('version.save_as_failed')
             return jsonify({'status': 'failed', 'error': str(exc), 'message': str(exc)}), 500

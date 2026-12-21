@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from kg_tool.search_text import build_search_text
+from kg_tool.progress import report_stage, report_work
 
 from kg_tool.neo4j_graph import Neo4jConfig, _import_driver, load_graph_from_neo4j, snapshot_properties
 from kg_tool.neo4j_writeback import WRITE_BATCH_SIZE, write_link_results_to_neo4j, write_relationship_rows
@@ -266,6 +267,7 @@ def _remove_legacy_generic_label(session: Any) -> int:
 
 
 def _write_entities(tx: Any, entities: list[ParsedEntity]) -> list[dict[str, Any]]:
+    report_work(0, len(entities), '个节点')
     # A single lookup avoids an all-node scan per input ID on graphs where
     # each ontology type has its own label and there is no global ID index.
     previous = {}
@@ -308,6 +310,7 @@ def _write_entities(tx: Any, entities: list[ParsedEntity]) -> list[dict[str, Any
                     "entity_id": key, "element_id": after["element_id"], "created": create,
                     "before": previous.get(key), "after": after,
                 }
+            report_work(len(changes), len(entities), '个节点')
     # Preserve the input order for the version log and subsequent rollback.
     return [changes[entity.input_id] for entity in entities]
 
@@ -327,6 +330,7 @@ def _write_relationships(
         })
 
     changes = {}
+    report_work(0, len(parsed.triples), '条关系')
     for name, rows in groups.items():
         for row, change in zip(rows, write_relationship_rows(tx, name, rows), strict=True):
             idx = row["idx"]
@@ -336,6 +340,8 @@ def _write_relationships(
                 "target_entity_id": triple.object_id, "relation_id": triple.predicate_id,
                 "element_id": change["after"]["element_id"],
             }
+            if len(changes) % WRITE_BATCH_SIZE == 0 or len(changes) == len(parsed.triples):
+                report_work(len(changes), len(parsed.triples), '条关系')
     return [changes[idx] for idx in range(len(parsed.triples))]
 
 
@@ -347,6 +353,7 @@ def upsert_triples_to_neo4j(config: Neo4jConfig, payload: str | Path | Mapping[s
             cleaned_legacy_entity_labels = _remove_legacy_generic_label(tx)
             entity_changes = _write_entities(tx, parsed.entities)
             entity_element_ids = {item["entity_id"]: item["element_id"] for item in entity_changes}
+            report_stage('ingestEdges')
             relationship_changes = _write_relationships(tx, parsed, entity_element_ids)
             tx.commit()
 

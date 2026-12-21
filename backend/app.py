@@ -33,6 +33,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from backend.offline_config import configure_offline_environment, offline_enabled, url_allowed_in_offline
 from backend.fknow_routes import register_fknow_routes
+from backend.system_log import install_request_logging, log
 from backend.ontology_routes import ontology_api
 from backend.ontology_attributes import attribute_patch, attribute_value_kind, stored_attribute_property_key
 from backend.graph_ontology_service import (
@@ -461,6 +462,7 @@ def create_app() -> Flask:
     app = Flask(__name__)
     app.json.sort_keys = False
     CORS(app, supports_credentials=True)
+    install_request_logging(app)
 
     @app.before_request
     def select_knowledge_graph() -> Any:
@@ -476,13 +478,12 @@ def create_app() -> Flask:
                 return None
             select_request_graph()
         except GraphRegistryError as exc:
+            log.warning('graph.selection_failed', exc_info=True)
             return jsonify({'message': str(exc), 'error': str(exc)}), 400
         return None
 
     @app.before_request
     def authenticate_api_request() -> Any:
-        if request.path.startswith('/api/'):
-            print(f"[API] {request.method} {request.path} from={request.remote_addr}", flush=True)
         if (
             request.method == 'OPTIONS'
             or not request.path.startswith('/api/')
@@ -605,6 +606,7 @@ def create_app() -> Flask:
                 'defaultDatabase': default_graph_database(),
             })
         except GraphRegistryError as exc:
+            log.exception('graph.list_failed')
             return jsonify({'message': str(exc)}), 503
 
     @app.post('/api/graphs')
@@ -615,11 +617,13 @@ def create_app() -> Flask:
                 payload.get('name'),
                 payload.get('description', ''),
             )
+            log.info('graph.created', extra={'details': {'graph': graph_record['database']}})
             return jsonify({
                 'message': '图谱已创建',
                 'graph': graph_summary(graph_record),
             }), 201
         except GraphRegistryError as exc:
+            log.exception('graph.create_failed')
             return jsonify({'message': str(exc), 'error': str(exc)}), 400
 
     @app.delete('/api/graphs/<database>')
@@ -627,12 +631,14 @@ def create_app() -> Flask:
         try:
             deleted = delete_registered_graph(database)
             FAULT_SEARCH_INDEX_READY.discard(deleted['database'])
+            log.info('graph.deleted', extra={'details': {'graph': deleted['database']}})
             return jsonify({
                 'message': '图谱已删除',
                 'deletedDatabase': deleted['database'],
                 'defaultDatabase': default_graph_database(),
             })
         except GraphRegistryError as exc:
+            log.exception('graph.delete_failed')
             return jsonify({'message': str(exc), 'error': str(exc)}), 400
 
     @app.get('/api/bert/status')
@@ -716,8 +722,8 @@ def create_app() -> Flask:
         try:
             ranked, graph = query_fault_chain_from_neo4j(text, preferred_node_id=preferred_node_id)
         except Exception as exc:
+            log.exception('query.failed')
             log_query_backend_strategy(text)
-            print(f"[FaultQuery][INDEX_ERROR] {exc}", flush=True)
             traceback.print_exception(type(exc), exc, exc.__traceback__)
             message = f'故障链索引查询失败：{exc}'
             return respond(build_api_envelope(False, 500, message, {**empty_query_result(), 'summary': message}), 500)
@@ -874,6 +880,7 @@ def proxy_plm_reasoning_request(url_env_key: str) -> Any:
             result=[],
         )), 403
     except urlerror.HTTPError as exc:
+        log.exception('upstream.http_failed', extra={'details': {'status': exc.code}})
         error_body = read_error_body(exc)
         return jsonify(build_api_envelope(
             success=False,
@@ -884,6 +891,7 @@ def proxy_plm_reasoning_request(url_env_key: str) -> Any:
             notify_icon=error_body.get('notifyIcon'),
         )), exc.code
     except urlerror.URLError as exc:
+        log.exception('upstream.connection_failed')
         return jsonify(build_api_envelope(
             success=False,
             code=502,
@@ -891,8 +899,10 @@ def proxy_plm_reasoning_request(url_env_key: str) -> Any:
             result=[],
         )), 502
     except TimeoutError:
+        log.exception('upstream.timeout')
         return jsonify(build_api_envelope(False, 504, '上游接口请求超时', [])), 504
     except Exception as exc:
+        log.exception('upstream.failed')
         return jsonify(build_api_envelope(False, 500, f'调用上游接口失败：{exc}', [])), 500
 
     envelope = normalize_api_envelope(upstream_data, status_code)
@@ -1112,6 +1122,7 @@ def run_local_reasoning(item: dict[str, Any]) -> dict[str, Any]:
     try:
         ranked, graph = query_fault_chain_from_neo4j(text)
     except Exception as exc:
+        log.exception('reasoning.query_failed')
         return {**empty_query_result(), 'summary': str(exc)}
     if not ranked:
         return {**empty_query_result(), 'summary': '未在知识图谱中匹配到相关节点。'}
@@ -2804,7 +2815,12 @@ def commit_graph_edit(database, action, write):
                     max_versions=None, commit=tx.commit,
                 )
             except (OSError, ValueError) as exc:
+                log.exception('graph.edit_version_failed')
                 raise ValueError('图谱版本保存失败，请检查历史文件和磁盘空间。') from exc
+    log.info('graph.edited', extra={'details': {
+        'graph': database, 'action': action, 'nodes_changed': len(changes['nodes']),
+        'relationships_changed': len(changes['relationships']),
+    }})
     touch_graph(database)
     return node_id
 
@@ -4202,6 +4218,7 @@ def log_query_backend_strategy(query_text: str, best_node: dict[str, Any] | None
 
 
 def log_runtime_config() -> None:
+    log.info('system.started', extra={'details': {'offline': offline_enabled()}})
     bert_source = resolve_project_bert_source()
     llm_state = 'enabled' if is_llm_query_enabled() else 'disabled'
     users = auth_users()
@@ -4236,6 +4253,7 @@ def log_runtime_config() -> None:
             flush=True,
         )
     except Exception as exc:
+        log.exception('startup.search_index_failed')
         print(f"[Startup] Fault search index unavailable: {exc}", flush=True)
 
 

@@ -11,6 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from backend.offline_config import configure_offline_environment, offline_enabled, url_allowed_in_offline
+from backend.system_log import log
 
 configure_offline_environment()
 
@@ -359,15 +360,18 @@ JSON 字段要求：
         with urlopen(request, timeout=90) as response:
             data = json.loads(response.read().decode('utf-8'))
     except HTTPError as exc:
+        log.warning('document.model_http_error', exc_info=True, extra={'details': {'status': exc.code}})
         body = exc.read().decode('utf-8', errors='replace')
         return None, f'大模型接口返回错误：{exc.code} {body[:300]}'
     except (URLError, TimeoutError, json.JSONDecodeError) as exc:
+        log.warning('document.model_unavailable', exc_info=True)
         return None, f'大模型调用失败：{exc}'
 
     content = data.get('choices', [{}])[0].get('message', {}).get('content', '')
     try:
         return _extract_json_object(content), ''
     except (json.JSONDecodeError, TypeError) as exc:
+        log.warning('document.model_invalid_result', exc_info=True)
         return None, f'大模型返回不是有效 JSON：{exc}'
 
 

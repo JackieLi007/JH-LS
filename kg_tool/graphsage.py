@@ -9,6 +9,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from kg_tool.models import Graph
+from kg_tool.progress import tracked
 from kg_tool.ml_text import normalize_embeddings
 
 
@@ -153,7 +154,7 @@ def train_graphsage_embeddings(
     pos_dst = torch.tensor([dst for _, dst in edge_pairs], device=device)
     final_loss = 0.0
 
-    for epoch in range(config.epochs):
+    for epoch in tracked(range(config.epochs), '轮'):
         optimizer.zero_grad()
         embeddings = model(x, adjacency_tensor)
         pos_score = _pair_scores(embeddings, pos_src, pos_dst)

@@ -17,7 +17,7 @@ async function readStages(response, onStage) {
         if (!text) continue;
         const message = JSON.parse(text);
         if (message.stage) {
-          onStage(message.stage);
+          onStage(message.stage, message);
         } else if (message.status >= 200 && message.status < 300) {
           return message.result;
         } else {

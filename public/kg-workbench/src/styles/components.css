@@ -670,6 +670,36 @@ textarea {
   font-weight: 600;
 }
 
+.import-progress {
+  display: grid;
+  gap: 9px;
+  margin: 14px 0;
+  padding: 14px 16px;
+  border: 1px solid #d3e4fb;
+  border-radius: 14px;
+  background: #f6faff;
+  color: #193c6b;
+  font-size: .92rem;
+  font-variant-numeric: tabular-nums;
+  --progress-fill: var(--primary-deep);
+}
+.import-progress__header {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.import-progress__header strong { white-space: nowrap; color: var(--progress-fill); }
+.import-progress progress { width: 100%; height: 9px; border: 0; border-radius: 8px; accent-color: var(--progress-fill); }
+.import-progress progress[value] { appearance: none; background: #deebfb; }
+.import-progress progress[value]::-webkit-progress-bar { background: #deebfb; border-radius: 8px; }
+.import-progress progress[value]::-webkit-progress-value { background: var(--progress-fill); border-radius: 8px; }
+.import-progress progress[value]::-moz-progress-bar { background: var(--progress-fill); border-radius: 8px; }
+.import-progress--done { --progress-fill: #0d8064; background: #f2fbf7; border-color: #cce9dd; color: #09614c; }
+#extraction-detail { font-size: .84rem; color: #506581; }
+#extraction-detail:empty { display: none; }
+
 .upload-box--stage {
   border-color: rgba(169, 191, 226, 0.85);
   border-style: dashed;

@@ -21,10 +21,11 @@ assert.equal(preview.headers[2].ownerColumnId, 'c0');
 assert.deepEqual(confirmationPayload(preview).relationMappings,
   [{ relationId: 'has-fault', sourceColumnId: 'c0', targetColumnId: 'c1' }]);
 assert.ok(!mappingMarkup([preview]).includes('<script>'));
-const busy = mappingMarkup([preview], { disabled: true, step: '<文件> · 正在更新检索索引…' });
+const busy = mappingMarkup([preview], { disabled: true, progress: { step: '<文件> · 正在更新检索索引…', percent: 72 } });
 assert.match(busy, /id="extraction-step" role="status">&lt;文件&gt; · 正在更新检索索引…/);
 assert.ok(busy.indexOf('extraction-step') < busy.indexOf('table-confirm-extract'));
-assert.doesNotMatch(busy, /<progress|progressbar|确认后入图/);
+assert.match(busy, /<progress [^>]*value="72"/);
+assert.doesNotMatch(busy, /确认后入图/);
 preview.headers.push({ ...preview.headers[0], columnId: 'c3', columnIndex: 3 });
 preview.bindings = [];
 refreshBindings(preview);

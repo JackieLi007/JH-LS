@@ -23,6 +23,7 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 from backend.ontology_attributes import attribute_property_key, convert_attribute_value
 from backend.ontology_routes import detail, locked_ontology_dir, read_record, write_record
 from backend.table_extract_service import _load_rocket_fault_namespace, _parse_component_reasons
+from kg_tool.progress import tracked
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RESULT_DIR = PROJECT_ROOT / 'artifacts' / 'table_extractions'
@@ -327,7 +328,7 @@ def extract_table(snapshot, content, mappings, relation_mappings):
         return identifier
 
     retained = 0
-    for row in table['rows']:
+    for row in tracked(table['rows'], '行'):
         values, number, row_slots, omissions = row['values'], row['rowNumber'], {}, []
         def omit(column_id, reason):
             omissions.append({'field': columns[column_id]['header'], 'rawText': values[column_id], 'reason': reason})

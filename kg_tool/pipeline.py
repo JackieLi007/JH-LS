@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import json
+import logging
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -102,6 +103,7 @@ def ingest_triples_link_and_index(
             "node_count": len(index_artifacts.node_order),
         }
     except Exception as exc:
+        logging.getLogger('jh.pipeline').exception('import.postprocess_failed')
         if "linking" not in summary:
             summary["linking"] = {"mode": "ml", "status": "failed"}
         summary["postprocess"] = {
@@ -164,6 +166,7 @@ def rollback_latest_version_and_reindex(
                     "node_count": len(index_artifacts.node_order),
                 }
         except Exception as exc:
+            logging.getLogger('jh.pipeline').exception('rollback.index_failed')
             summary["postprocess"] = {
                 "status": "skipped",
                 "error": str(exc),

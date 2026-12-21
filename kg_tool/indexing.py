@@ -11,6 +11,7 @@ from kg_tool.graph_ops import subgraph
 from kg_tool.graphsage import GraphSAGEConfig, train_graphsage_embeddings
 from kg_tool.ml_text import build_node_texts, get_sentence_bert_encoder, resolve_default_sentence_model_name
 from kg_tool.models import Graph
+from kg_tool.progress import report_stage
 
 
 @dataclass
@@ -40,6 +41,7 @@ def build_semantic_index(graph: Graph, artifact_dir: str | Path, config: IndexCo
     node_order, node_texts = build_node_texts(graph)
     sentence_encoder = get_sentence_bert_encoder(model_name=config.sentence_model_name, device=config.device)
     text_embeddings = sentence_encoder.encode(node_texts, batch_size=config.sentence_batch_size)
+    report_stage('indexStructure')
     graph_embeddings, training_info = train_graphsage_embeddings(
         graph,
         node_order=node_order,
@@ -70,6 +72,7 @@ def build_semantic_index(graph: Graph, artifact_dir: str | Path, config: IndexCo
             for index, node_id in enumerate(node_order)
         ],
     }
+    report_stage('saveIndex')
     metadata_path = artifact_root / "metadata.json"
     embedding_path = artifact_root / "embeddings.npz"
     graph_snapshot_path = artifact_root / "graph_snapshot.json"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from collections import OrderedDict
+from contextvars import ContextVar
 from pathlib import Path
 from threading import Lock
 from typing import Callable, Hashable, Iterable
@@ -27,6 +28,7 @@ from sentence_transformers import SentenceTransformer
 from transformers import AutoModel, AutoTokenizer
 
 from kg_tool.models import Graph, Node
+from kg_tool.progress import report_work, stage_listener
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -236,6 +238,8 @@ class BertTextEncoder:
             inputs.extend({field: values[i] for field, values in tokens.items()} for i in range(size))
 
         result = np.empty((len(texts), hidden_size), dtype=np.float32)
+        processed = 0
+        report_work(0, len(texts), '个节点')
         for (size, _), indices in groups.items():
             # Truncated texts with identical model inputs share one forward pass.
             keys = [(size, *(tensor.numpy().tobytes() for tensor in inputs[i].values())) for i in indices]
@@ -254,9 +258,13 @@ class BertTextEncoder:
                     encoded = self.model(**batch)
                     pooled = _mean_pool(encoded.last_hidden_state, batch["attention_mask"])
                     output.append(normalize_embeddings(pooled[:count].cpu().numpy().astype(np.float32)))
+                    if offset + count < len(pending):
+                        report_work(processed + offset + count, len(texts), '个节点')
                 return np.concatenate(output)
 
             result[indices] = self.cache.encode(keys, compute)
+            processed += len(indices)
+            report_work(processed, len(texts), '个节点')
         return result
 
 
@@ -274,6 +282,17 @@ def get_bert_text_encoder(
         return encoder
 
 
+_index_batch = ContextVar('index_batch', default=None)
+
+
+def _count_index_batch(module, args, output):
+    # SentenceTransformer sorts and pads inputs internally. Observe completed
+    # batches without changing inference order, padding or the resulting vectors.
+    count = _index_batch.get()
+    if count is not None and isinstance(output, dict) and 'sentence_embedding' in output:
+        count(len(output['sentence_embedding']))
+
+
 class SentenceBertEncoder:
     def __init__(
         self,
@@ -288,6 +307,7 @@ class SentenceBertEncoder:
         local_only = KG_HF_OFFLINE or model_source != self.model_name
         try:
             self.model = SentenceTransformer(model_source, device=self.device, local_files_only=local_only)
+            self.model[-1].register_forward_hook(_count_index_batch)
         except Exception as exc:
             raise RuntimeError(
                 f"无法加载 Sentence-BERT 模型 {model_name}。请确认模型名可用，或先在联网环境下完成下载。"
@@ -298,13 +318,25 @@ class SentenceBertEncoder:
             embedding_dim = int(self.model.get_sentence_embedding_dimension())
             return np.zeros((0, embedding_dim), dtype=np.float32)
         def encode_missing(pending: list[str]) -> np.ndarray:
-            embeddings = self.model.encode(
-                pending,
-                batch_size=batch_size,
-                convert_to_numpy=True,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            )
+            done = 0
+
+            def count(size):
+                nonlocal done
+                done += size
+                report_work(done, len(pending), '段文本')
+
+            token = _index_batch.set(count if stage_listener.get() else None)
+            try:
+                report_work(0, len(pending), '段文本')
+                embeddings = self.model.encode(
+                    pending,
+                    batch_size=batch_size,
+                    convert_to_numpy=True,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                )
+            finally:
+                _index_batch.reset(token)
             return np.asarray(embeddings, dtype=np.float32)
 
         return self.cache.encode(texts, encode_missing)
