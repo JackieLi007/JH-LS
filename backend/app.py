@@ -11,6 +11,7 @@ import time
 import traceback
 import zipfile
 from collections import defaultdict, deque
+from collections.abc import Callable
 from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
@@ -21,7 +22,7 @@ from urllib import parse as urlparse
 from urllib import request as urlrequest
 from uuid import uuid4
 
-from flask import Flask, g, has_request_context, jsonify, request
+from flask import Flask, current_app, g, has_request_context, jsonify, request
 from flask_cors import CORS
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from neo4j import GraphDatabase
@@ -84,6 +85,59 @@ FAULT_CHAIN_RANK_CRITERIA = (
     ('finalRelevanceScore', -1),
     ('subjectMatchScore', -1),
 )
+
+FMEA_QUERY_ENGINE = 'unit-system-index-v5'
+FMEA_SEARCH_INDEX_NAME = 'fmea_unit_system_search'
+FMEA_SEARCH_INDEX_READY: set[str] = set()
+FMEA_SEARCH_INDEX_LOCK = Lock()
+FMEA_ENTITY_LABELS = {'单机', 'Machine', '系统', 'System'}
+FMEA_FAULT_LABELS = {
+    '单机级故障模式', 'UnitFailureMode', '系统级故障模式', 'SystemFailureMode',
+}
+
+FMEA_NEIGHBORS_QUERY = '''
+    UNWIND $nodeIds AS nodeId
+    MATCH (node) WHERE elementId(node) = nodeId
+    OPTIONAL MATCH (node)-[relation]-(neighbor)
+    WHERE ($relationTypes IS NULL OR type(relation) IN $relationTypes)
+      AND (NOT $valueOnly OR any(label IN labels(neighbor) WHERE label IN $valueLabels))
+    RETURN {id: elementId(node), labels: labels(node), props: properties(node)} AS node,
+           CASE WHEN neighbor IS NULL THEN null ELSE
+               {id: elementId(neighbor), labels: labels(neighbor), props: properties(neighbor)}
+           END AS neighbor,
+           CASE WHEN relation IS NULL THEN null ELSE
+               {source: elementId(startNode(relation)), relation: type(relation),
+                target: elementId(endNode(relation))}
+           END AS edge
+'''
+
+FMEA_FIELD_ALIASES = {
+    'productName': ('productName', '产品名称', 'owner'),
+    'function': ('function', '功能'),
+    'faultReason': ('faultReason', '故障原因'),
+    'countermeasures': ('countermeasures', '对应措施', '应对措施', '设计措施'),
+    'taskPhase': ('taskPhase', '任务阶段', '发生阶段'),
+    'singlePoint': ('singlePoint', '是否单点'),
+    'severityCategory': ('severityCategory', '严酷度类别', '严酷度等级', '严酷度'),
+    'occurrenceRating': ('occurrenceRating', '发生概率等级', '发生概率'),
+}
+
+FMEA_RELATION_FIELDS = {
+    'HAS_FUNCTION': 'function',
+    'SOLUTION': 'countermeasures',
+    'OCCURRENCE_STAGE': 'taskPhase',
+    'YES_OR_NO': 'singlePoint',
+    'LEVEL_CLASSIFICATION': 'severityCategory',
+    'PROBABILITY': 'occurrenceRating',
+    **{alias: field for field, aliases in FMEA_FIELD_ALIASES.items() for alias in aliases},
+}
+
+FMEA_ATTRIBUTE_LABELS = {
+    'OccurrenceStage': 'taskPhase', 'ProbabilityLevel': 'occurrenceRating',
+    'SeverityLevel': 'severityCategory', 'SinglePoint': 'singlePoint',
+    **{alias: field for field, aliases in FMEA_FIELD_ALIASES.items() for alias in aliases},
+}
+
 AUTH_COOKIE_NAME = 'jh_auth'
 AUTH_SESSION_MAX_AGE = 12 * 60 * 60
 AUTH_RUNTIME_SECRET = secrets.token_urlsafe(32)
@@ -631,6 +685,7 @@ def create_app() -> Flask:
         try:
             deleted = delete_registered_graph(database)
             FAULT_SEARCH_INDEX_READY.discard(deleted['database'])
+            FMEA_SEARCH_INDEX_READY.discard(deleted['database'])
             log.info('graph.deleted', extra={'details': {'graph': deleted['database']}})
             return jsonify({
                 'message': '图谱已删除',
@@ -763,21 +818,39 @@ def create_app() -> Flask:
             top_matches = build_top_matches(text, [{**node, 'score': 100}])
         return jsonify(build_api_envelope(True, 200, '候选结果已切换', build_query_result_payload(text, node, graph, top_matches)))
 
-    @app.get('/api/fmea/current-fault-modes')
-    def fmea_current_fault_modes() -> Any:
-        return jsonify(build_api_envelope(True, 200, '操作成功', list_current_fault_modes()))
-
     @app.route('/api/fmea/inference-results', methods=['GET', 'POST'])
     def fmea_inference_results() -> Any:
-        return jsonify(build_api_envelope(True, 200, '操作成功', infer_fmea_results(read_fault_mode_inputs())))
-
-    @app.get('/api/fta/current-fault-modes')
-    def fta_current_fault_modes() -> Any:
-        return jsonify(build_api_envelope(True, 200, '操作成功', list_current_fault_modes()))
+        items = read_fault_mode_inputs()
+        payload = request.get_json(silent=True) if request.method == 'POST' else None
+        print(
+            f'[FmeaInferenceInput] method={request.method} '
+            f'contentType={request.content_type or "none"} '
+            f'queryKeys={list(request.args.keys())} jsonType={type(payload).__name__} '
+            f'itemCount={len(items)}',
+            flush=True,
+        )
+        if not items:
+            app.logger.warning('FMEA 请求没有解析到输入记录，请检查请求方法、Content-Type 和 JSON Body。')
+        results = infer_fmea_results(items)
+        response = jsonify(build_api_envelope(True, 200, '操作成功', results))
+        response.headers['X-Fmea-Inference-Engine'] = FMEA_QUERY_ENGINE
+        print(
+            f'[FmeaInferenceResponse] status={response.status_code} '
+            f'resultCount={len(results)} bytes={len(response.get_data())}',
+            flush=True,
+        )
+        return response
 
     @app.route('/api/fta/inference-results', methods=['GET', 'POST'])
     def fta_inference_results() -> Any:
-        return jsonify(build_api_envelope(True, 200, '操作成功', infer_fta_results(read_fault_mode_inputs())))
+        try:
+            results = infer_fta_results(read_fault_mode_inputs())
+        except Exception:
+            app.logger.exception('FTA 查询或故障树生成失败')
+            return jsonify(build_api_envelope(
+                False, 500, 'FTA 查询或故障树生成失败，请检查服务端日志。', [],
+            )), 500
+        return jsonify(build_api_envelope(True, 200, '操作成功', results))
 
     register_fknow_routes(app)
     app.register_blueprint(ontology_api)
@@ -993,6 +1066,252 @@ def build_api_envelope(
     }
 
 
+def first_value(props: dict[str, Any], *keys: str) -> Any:
+    return next((props[key] for key in keys if text_value(props.get(key))), None)
+
+
+def text_value(value: Any) -> str:
+    if value is None:
+        return ''
+    if isinstance(value, list):
+        return '；'.join(filter(None, map(text_value, value)))
+    return str(value).strip()
+
+
+def ensure_fmea_search_index() -> None:
+    """Build a scoped index once; index native properties without a graph-wide backfill."""
+    database = get_database()
+    if database in FMEA_SEARCH_INDEX_READY:
+        return
+    with FMEA_SEARCH_INDEX_LOCK:
+        if database in FMEA_SEARCH_INDEX_READY:
+            return
+        labels = '|'.join(quote_cypher_identifier(label) for label in sorted(FMEA_ENTITY_LABELS | FMEA_FAULT_LABELS))
+        properties = ', '.join(
+            'node.' + quote_cypher_identifier(field)
+            for field in ('name', 'searchText', 'owner', 'productName', '产品名称',
+                          'alias', 'aliases', 'rawText', 'raw_text', 'key', 'description')
+        )
+        query = (
+            f'CREATE FULLTEXT INDEX {quote_cypher_identifier(FMEA_SEARCH_INDEX_NAME)} IF NOT EXISTS '
+            f'FOR (node:{labels}) ON EACH [{properties}]'
+        )
+        with get_driver().session(database=database) as session:
+            session.run(query).consume()
+            session.run('CALL db.awaitIndexes($timeout)', timeout=30).consume()
+        FMEA_SEARCH_INDEX_READY.add(database)
+
+
+def fetch_fmea_context(session: Any, matched_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read only matched owners/faults, their neighbors and separate attribute values."""
+    config = fault_query_config()
+    node_map: dict[str, dict[str, Any]] = {}
+    edge_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def read_neighbors(node_ids: set[str], relation_types: list[str] | None = None, *, value_only: bool = False) -> None:
+        if not node_ids:
+            return
+        rows = session.run(
+            FMEA_NEIGHBORS_QUERY,
+            nodeIds=sorted(node_ids), relationTypes=relation_types,
+            valueOnly=value_only, valueLabels=config['semanticRoles']['attribute_value'],
+        ).data()
+        for row in rows:
+            for key in ('node', 'neighbor'):
+                node = row.get(key)
+                if node:
+                    node_map[node['id']] = node
+            edge = row.get('edge')
+            if edge:
+                edge_map[(edge['source'], edge['relation'], edge['target'])] = edge
+
+    fault_relations = sorted({
+        'HAS_FAILURE_MODE', *RELATION_TYPE_ALIASES.get('HAS_FAILURE_MODE', ()),
+        *config['relationGroups']['fault_link'],
+    })
+    read_neighbors({matched_id}, fault_relations)
+    matched = node_map.get(matched_id)
+    if not matched:
+        return [], []
+    if FMEA_ENTITY_LABELS.intersection(matched['labels']):
+        owner_ids = {matched_id}
+        selected_fault_ids: set[str] = set()
+    elif FMEA_FAULT_LABELS.intersection(matched['labels']):
+        owner_ids = {node_id for node_id, node in node_map.items() if FMEA_ENTITY_LABELS.intersection(node['labels'])}
+        selected_fault_ids = {matched_id}
+        read_neighbors(owner_ids, fault_relations)
+    else:
+        return [], []
+    selected_fault_ids.update(
+        node_id for node_id, node in node_map.items()
+        if FMEA_FAULT_LABELS.intersection(node['labels'])
+    )
+    # Retrieve complete business fields in one batch, including incoming causes.
+    core_ids = owner_ids | selected_fault_ids
+    read_neighbors(core_ids)
+    # A sibling fault can belong to another object too; retain its field fallback.
+    extra_owner_ids: set[str] = set()
+    for edge in edge_map.values():
+        if (normalize_relation_type(edge['relation']) != 'HAS_FAILURE_MODE'
+                and edge['relation'] not in config['relationGroups']['fault_link']):
+            continue
+        for fault_id, owner_id in ((edge['source'], edge['target']), (edge['target'], edge['source'])):
+            owner = node_map.get(owner_id)
+            if fault_id in selected_fault_ids and owner and FMEA_ENTITY_LABELS.intersection(owner['labels']):
+                extra_owner_ids.add(owner_id)
+    extra_owner_ids -= owner_ids
+    if extra_owner_ids and matched_id not in owner_ids:
+        read_neighbors(extra_owner_ids)
+    value_relations = sorted({'HAS', *RELATION_TYPE_ALIASES.get('HAS', ())})
+    read_neighbors(set(node_map) - core_ids - extra_owner_ids, value_relations, value_only=True)
+    return list(node_map.values()), list(edge_map.values())
+
+
+def query_fmea_records_from_neo4j(text: str) -> list[dict[str, Any]]:
+    """Reuse the original indexed fault-chain matcher; only adapt its best match to FMEA."""
+    started = time.perf_counter()
+    ranked, _ = query_fault_chain_from_neo4j(text, fmea_only=True)
+    matched_at = time.perf_counter()
+    if not ranked:
+        return []
+    database = get_database()
+    with get_driver().session(database=database) as session:
+        nodes, edges = fetch_fmea_context(session, ranked[0]['id'])
+    records = build_fmea_records(ranked[0]['id'], nodes, edges, normalize_relation_type)
+    print(
+        f'[FmeaGraphQuery] engine={FMEA_QUERY_ENGINE} nodes={len(nodes)} edges={len(edges)} '
+        f'matchMs={(matched_at - started) * 1000:.1f} '
+        f'fieldsMs={(time.perf_counter() - matched_at) * 1000:.1f}',
+        flush=True,
+    )
+    return records
+
+
+def build_fmea_records(
+    best_id: str,
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    normalize_relation_type: Callable[[str], str],
+) -> list[dict[str, Any]]:
+    config = fault_query_config()
+    node_map = {node['id']: node for node in nodes}
+    entity_ids = {node['id'] for node in nodes if FMEA_ENTITY_LABELS.intersection(node['labels'])}
+    eligible_fault_ids = {node['id'] for node in nodes if FMEA_FAULT_LABELS.intersection(node['labels'])}
+    eligible_ids = entity_ids | eligible_fault_ids
+    if best_id not in eligible_ids:
+        return []
+    fault_labels = set(config['semanticRoles']['fault_mode'])
+    fault_ids = {
+        node['id'] for node in nodes
+        if fault_labels.intersection(node['labels']) or first_value(node['props'], 'faultMode', '故障模式')
+    }
+    neighbors: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    causes_by_target: dict[str, set[str]] = defaultdict(set)
+    support_labels = {
+        **FMEA_ATTRIBUTE_LABELS,
+        **{label: 'function' for label in config['semanticRoles']['function']},
+        **{label: 'countermeasures' for label in config['semanticRoles']['measure']},
+    }
+    faults_by_owner: dict[str, set[str]] = defaultdict(set)
+    owners_by_fault: dict[str, set[str]] = defaultdict(set)
+    for edge in edges:
+        source, target = edge['source'], edge['target']
+        if source not in node_map or target not in node_map:
+            continue
+        raw_relation = edge['relation']
+        relation = normalize_relation_type(raw_relation)
+        neighbors[source].append((relation, target))
+        neighbors[target].append((relation, source))
+        if relation == 'LEADS_TO' or raw_relation in config['relationGroups']['causal_link']:
+            causes_by_target[target].add(source)
+        if relation == 'HAS_FAILURE_MODE' or raw_relation in config['relationGroups']['fault_link']:
+            if source in eligible_fault_ids and target in entity_ids:
+                source, target = target, source
+            if source in entity_ids and target in eligible_fault_ids:
+                faults_by_owner[source].add(target)
+                owners_by_fault[target].add(source)
+
+    selected: set[str] = set(faults_by_owner.get(best_id, ()))
+    if best_id in eligible_fault_ids:
+        for owner_id in owners_by_fault.get(best_id, ()):
+            selected.update(faults_by_owner[owner_id])
+        selected.add(best_id)
+    if not selected:
+        selected.add(best_id)
+
+    support_cache: dict[str, dict[str, Any]] = {}
+
+    def stored_fields(node_id: str) -> dict[str, Any]:
+        if node_id in support_cache:
+            return support_cache[node_id]
+        props = node_map[node_id]['props']
+        values = {field: first_value(props, *aliases) for field, aliases in FMEA_FIELD_ALIASES.items()}
+        linked: dict[str, list[str]] = defaultdict(list)
+        for relation, neighbor_id in neighbors[node_id]:
+            neighbor = node_map[neighbor_id]
+            field = FMEA_RELATION_FIELDS.get(relation)
+            if relation == 'HAS':
+                field = next((support_labels[label] for label in neighbor['labels'] if label in support_labels), None)
+                field = field or FMEA_ATTRIBUTE_LABELS.get(text_value(neighbor['props'].get('name')))
+            if relation in config['relationGroups']['measure_link']:
+                field = 'countermeasures'
+            if not field or (neighbor_id in fault_ids and field != 'faultReason'):
+                continue
+            # Attribute nodes can point to separate value nodes via HAS/有.
+            attribute_values = [
+                node_map[value_id]['props'] for value_relation, value_id in neighbors[neighbor_id]
+                if value_relation == 'HAS' and value_id != node_id
+                and set(node_map[value_id]['labels']).intersection(config['semanticRoles']['attribute_value'])
+            ]
+            for value_props in attribute_values or [neighbor['props']]:
+                if (
+                    relation == 'HAS' and value_props is neighbor['props']
+                    and text_value(value_props.get('name')) in FMEA_ATTRIBUTE_LABELS
+                    and first_value(value_props, 'value_list', 'value') is None
+                ):
+                    continue
+                value = text_value(first_value(value_props, 'value_list', 'value', 'name'))
+                if value and value not in linked[field]:
+                    linked[field].append(value)
+        for field, value_list in linked.items():
+            if not text_value(values.get(field)):
+                values[field] = '；'.join(value_list)
+        if not text_value(values.get('faultReason')):
+            # A -> B means A is a cause of B; outgoing effects are not causes.
+            causes = [
+                text_value(node_map[cause_id]['props'].get('name'))
+                for cause_id in sorted(causes_by_target.get(node_id, ()))
+            ]
+            values['faultReason'] = '；'.join(dict.fromkeys(cause for cause in causes if cause)) or None
+        support_cache[node_id] = values
+        return values
+
+    records = []
+    for fault_id in sorted(selected):
+        node = node_map[fault_id]
+        props = node['props']
+        owner_ids = sorted(owners_by_fault.get(fault_id, ()))
+        # An explicitly matched object disambiguates faults shared by several objects.
+        if best_id in owner_ids:
+            owner_ids = [best_id]
+        fields = dict(stored_fields(fault_id))
+        for field in FMEA_FIELD_ALIASES:
+            if text_value(fields.get(field)):
+                continue
+            owner_values = [text_value(stored_fields(owner_id).get(field)) for owner_id in owner_ids]
+            if field == 'productName':
+                owner_values = [text_value(first_value(node_map[owner_id]['props'], *FMEA_FIELD_ALIASES['productName'], 'name')) for owner_id in owner_ids]
+            fields[field] = '；'.join(dict.fromkeys(value for value in owner_values if value)) or None
+        records.append({
+            'id': text_value(props.get('id')) or fault_id,
+            'faultMode': first_value(props, 'faultMode', '故障模式') or (props.get('name') if fault_id in fault_ids else None),
+            'countermeasures': fields.get('countermeasures'),
+            '_properties': {**props, **fields},
+        })
+    print(f'[FmeaGraphQuery] matchedName={node_map[best_id]["props"].get("name")!r} resultCount={len(records)}', flush=True)
+    return records
+
+
 def read_fault_mode_inputs() -> list[dict[str, Any]]:
     if request.method == 'GET':
         return read_fault_mode_inputs_from_query()
@@ -1011,39 +1330,19 @@ def read_fault_mode_inputs() -> list[dict[str, Any]]:
 
 def read_fault_mode_inputs_from_query() -> list[dict[str, Any]]:
     for key in ('items', 'data', 'faultModes', 'result'):
-        parsed = parse_query_json_list(key)
-        if parsed:
-            return parsed
+        if key in request.args:
+            return parse_query_json_list(key)
 
-    fields = (
-        'id',
-        'productName',
-        'function',
-        'faultMode',
-        'faultReason',
-        'name',
-        'text',
-        'countermeasures',
-        'taskPhase',
-        'singlePoint',
-        'severityCategory',
-        'occurrenceRating',
-    )
+    fields = ('id', 'text', 'faultMode', 'name', *FMEA_FIELD_ALIASES)
     values_by_field = {field: request.args.getlist(field) for field in fields}
     item_count = max((len(values) for values in values_by_field.values()), default=0)
-    if item_count <= 1:
-        text = request.args.get('text') or request.args.get('faultMode') or request.args.get('name') or ''
-        return [{'id': request.args.get('id') or '', 'faultMode': text}]
-
     items: list[dict[str, Any]] = []
-    for index in range(item_count):
+    for index in range(max(1, item_count)):
         item = {
             field: values[index].strip()
             for field, values in values_by_field.items()
             if index < len(values) and values[index].strip()
         }
-        if not item.get('faultMode'):
-            item['faultMode'] = item.get('text') or item.get('name') or ''
         items.append(item)
     return items
 
@@ -1062,136 +1361,228 @@ def parse_query_json_list(key: str) -> list[dict[str, Any]]:
 
 
 def normalize_fault_mode_items(values: list[Any]) -> list[dict[str, Any]]:
-    return [item if isinstance(item, dict) else {'faultMode': str(item)} for item in values]
+    return [item if isinstance(item, dict) else {'faultMode': text_value(item)} for item in values]
 
 
-def list_current_fault_modes() -> list[dict[str, Any]]:
-    graph = fetch_graph_from_neo4j()
-    fault_nodes = [
-        node for node in graph['nodes']
-        if semantic_role_for_node(node) == 'fault_mode'
-    ]
-    return [build_plm_fault_mode_view(node) for node in sorted(fault_nodes, key=lambda item: (item.get('level', ''), item.get('name', '')))]
-
-
-def build_plm_fault_mode_view(node: dict[str, Any]) -> dict[str, Any]:
-    return {
-        'id': node.get('id', ''),
-        'containerPath': None,
-        'createBy': None,
-        'createFullName': None,
-        'createName': None,
-        'createOrgId': None,
-        'createTime': None,
-        'createDeptId': None,
-        'deleteFlag': None,
-        'updateBy': None,
-        'updateName': None,
-        'updateFullName': None,
-        'updateTime': None,
-        'updateOrgId': None,
-        'updateDeptId': None,
-        'partOid': node.get('id', ''),
-        'productName': node.get('owner') or None,
-        'productCode': None,
-        'function': None,
-        'faultMode': node.get('name') or None,
-        'faultReason': None,
-        'countermeasures': None,
-        'taskPhase': None,
-        'singlePoint': None,
-        'severityCategory': None,
-        'occurrenceRating': None,
-        'projectId': None,
-    }
-
-
-def infer_fmea_results(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [build_fmea_result(item, run_local_reasoning(item)) for item in items]
-
-
-def infer_fta_results(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [build_fta_tree(item, run_local_reasoning(item)) for item in items]
-
-
-def run_local_reasoning(item: dict[str, Any]) -> dict[str, Any]:
-    text = build_inference_text(item)
-    if not text:
-        return empty_query_result()
-
-    try:
-        ranked, graph = query_fault_chain_from_neo4j(text)
-    except Exception as exc:
-        log.exception('reasoning.query_failed')
-        return {**empty_query_result(), 'summary': str(exc)}
-    if not ranked:
-        return {**empty_query_result(), 'summary': '未在知识图谱中匹配到相关节点。'}
-
-    best = ranked[0]
-    subgraph = best.get('faultChainSubgraph') or subgraph_metadata(graph)
-    related = collect_related_from_subgraph(best['id'], subgraph)
-    reasoning = build_full_chain_reasoning(text, best, graph, related, subgraph)
-    return {
-        'nodeId': best['id'],
-        'title': f"命中图谱节点：{best['name']}",
-        'summary': reasoning['summary'],
-        'checks': reasoning['checks'],
-        'matchedNode': best['name'],
-        'matchedLabel': best['label'],
-        'reasoningSteps': reasoning['steps'],
-    }
+def inference_description(item: dict[str, Any]) -> str:
+    return text_value(first_value(item, 'text', 'faultMode', 'name'))
 
 
 def build_inference_text(item: dict[str, Any]) -> str:
-    fields = ('productName', 'function', 'faultMode', 'name', 'text')
-    return ' '.join(str(item.get(field, '')).strip() for field in fields if str(item.get(field, '')).strip())
+    """Keep product/function context alongside the first nonempty query value."""
+    parts = [text_value(item.get('productName')), text_value(item.get('function')), inference_description(item)]
+    return ' '.join(dict.fromkeys(part for part in parts if part))
 
 
-def build_fmea_result(item: dict[str, Any], reasoning: dict[str, Any]) -> dict[str, Any]:
-    checks = reasoning.get('checks', [])
+def fmea_single_point_value(value: Any) -> str | None:
+    """Emit A/B/null; conflicting or unsupported stored values stay unknown."""
+    codes: set[str] = set()
+    for part in re.split(r'[；;、/,|]+', text_value(value)):
+        part = part.strip().upper()
+        if not part:
+            continue
+        if part in ('A', '是'):
+            codes.add('A')
+        elif part in ('B', '否'):
+            codes.add('B')
+        else:
+            return None
+    return next(iter(codes)) if len(codes) == 1 else None
+
+
+def build_fmea_result(item: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+    """Return only the ten PLM fields, preferring caller values except for the matched fault."""
+    props = record.get('_properties') or {}
+
+    def field_value(field: str) -> str | None:
+        return (
+            text_value(item.get(field))
+            or text_value(record.get(field))
+            or text_value(first_value(props, *FMEA_FIELD_ALIASES[field]))
+            or None
+        )
+
     return {
-        'id': item.get('id') or reasoning.get('nodeId') or '',
-        'productName': item.get('productName') or infer_stage_node_name(reasoning, '系统级') or infer_stage_node_name(reasoning, '单体级'),
-        'function': item.get('function'),
-        'faultMode': reasoning.get('matchedNode') or item.get('faultMode'),
-        'faultReason': item.get('faultReason'),
-        'countermeasures': item.get('countermeasures') or extract_check_value(checks, '设计措施'),
-        'taskPhase': item.get('taskPhase') or extract_check_value(checks, '发生阶段'),
-        'singlePoint': item.get('singlePoint') or single_point_code(extract_check_value(checks, '是否单点')),
-        'severityCategory': item.get('severityCategory') or extract_check_value(checks, '严酷度'),
-        'occurrenceRating': item.get('occurrenceRating') or extract_check_value(checks, '发生概率'),
+        'id': text_value(item.get('id')) or text_value(record.get('id')),
+        'productName': field_value('productName'),
+        'function': field_value('function'),
+        'faultMode': (
+            text_value(record.get('faultMode')) or text_value(item.get('faultMode'))
+            or inference_description(item) or None
+        ),
+        'faultReason': field_value('faultReason'),
+        'countermeasures': field_value('countermeasures'),
+        'taskPhase': field_value('taskPhase'),
+        'singlePoint': fmea_single_point_value(field_value('singlePoint')),
+        'severityCategory': field_value('severityCategory'),
+        'occurrenceRating': field_value('occurrenceRating'),
     }
 
 
-def build_fta_tree(item: dict[str, Any], reasoning: dict[str, Any]) -> dict[str, Any]:
-    steps = reasoning.get('reasoningSteps') or []
-    ordered = list(reversed(steps))
-    if not ordered:
-        source_id = item.get('id') or reasoning.get('nodeId') or ''
-        return build_fta_node('1', '0', item.get('faultMode') or reasoning.get('matchedNode') or '', source_id, None, True)
+def fta_causal_relation_types() -> set[str]:
+    return {
+        'LEADS_TO', *RELATION_TYPE_ALIASES['LEADS_TO'],
+        *fault_query_config()['relationGroups']['causal_link'],
+    }
 
-    root_source_id = ordered[0].get('nodeId') or item.get('id')
-    root = build_fta_node(
-        '1',
-        '0',
-        ordered[0].get('nodeName', ''),
-        root_source_id,
-        None,
-        ordered[0].get('nodeId') == reasoning.get('nodeId'),
-    )
-    cursor = root
-    for index, step in enumerate(ordered[1:], start=2):
-        child = build_fta_node(
-            str(index),
-            cursor['id'],
-            step.get('nodeName', ''),
-            step.get('nodeId') or item.get('id'),
-            cursor.get('fmeaId'),
-            step.get('nodeId') == reasoning.get('nodeId'),
+
+def fta_event_anchor_ids(graph: dict[str, Any], matched_id: str) -> set[str]:
+    events = {
+        str(node['id']) for node in graph.get('nodes', [])
+        if semantic_role_for_node(node) in {'fault_mode', 'phenomenon'}
+    }
+    if matched_id in events:
+        return {matched_id}
+    # An entity supplies fault anchors, not a fabricated causal parent.
+    anchors: set[str] = set()
+    for edge in graph.get('edges', []):
+        if relation_group_for_edge(edge) != 'fault_link':
+            continue
+        source, target = str(edge['from']), str(edge['to'])
+        neighbor = target if source == matched_id else source if target == matched_id else ''
+        if neighbor in events:
+            anchors.add(neighbor)
+    return anchors
+
+
+def fetch_fta_causal_graph(
+    session: Any, graph: dict[str, Any], matched_id: str,
+) -> dict[str, Any]:
+    """Load both causes and effects in bounded batches without selecting one branch."""
+    anchors = fta_event_anchor_ids(graph, matched_id)
+    if not anchors:
+        return {'nodes': graph['nodes'], 'edges': []}
+    config = fault_query_config()
+    limits = config['limits']
+    max_nodes, max_edges = int(limits['maxResultNodes']), int(limits['maxResultEdges'])
+    event_labels = sorted({
+        *config['semanticRoles']['fault_mode'], *config['semanticRoles']['phenomenon'],
+    })
+    nodes = {str(node['id']): node for node in graph['nodes']
+             if str(node['id']) in anchors | {matched_id}}
+    edges = {
+        (str(edge['from']), str(edge['to']), 'fault_link'): edge
+        for edge in graph['edges']
+        if relation_group_for_edge(edge) == 'fault_link'
+        and str(edge['from']) in nodes and str(edge['to']) in nodes
+    }
+    query = '''
+        UNWIND $nodeIds AS nodeId
+        MATCH (node) WHERE elementId(node) = nodeId
+        MATCH (node)-[rel]-(neighbor)
+        WHERE type(rel) IN $relationTypes
+          AND any(label IN labels(neighbor) WHERE label IN $eventLabels)
+        RETURN elementId(neighbor) AS id,
+               head([label IN labels(neighbor) WHERE label IN $eventLabels]) AS label,
+               properties(neighbor) AS props,
+               elementId(startNode(rel)) AS source,
+               type(rel) AS relation,
+               elementId(endNode(rel)) AS target
+        LIMIT $rowLimit
+    '''
+    expanded: set[str] = set()
+    frontier = anchors
+    for _ in range(max(1, min(5, int(limits['maxDepth'])))):
+        if not frontier:
+            break
+        rows = session.run(
+            query, nodeIds=sorted(frontier), relationTypes=sorted(fta_causal_relation_types()),
+            eventLabels=event_labels, rowLimit=max_edges * 2 + 1,
+        ).data()
+        if len(rows) >= max_edges * 2 + 1:
+            raise ValueError('FTA 因果关系超过读取上限，请缩小查询范围或调整查询限制。')
+        expanded.update(frontier)
+        frontier = set()
+        for row in rows:
+            neighbor_id = str(row['id'])
+            if neighbor_id not in nodes:
+                nodes[neighbor_id] = build_node_view(row)
+            edge = build_edge_view(row)
+            edges[(str(edge['from']), str(edge['to']), 'causal_link')] = edge
+            if neighbor_id not in expanded:
+                frontier.add(neighbor_id)
+        if len(nodes) > max_nodes or len(edges) > max_edges:
+            raise ValueError('FTA 因果子图超过节点或关系上限，请缩小查询范围或调整查询限制。')
+    return {'nodes': list(nodes.values()), 'edges': list(edges.values())}
+
+
+def build_fta_trees(
+    item: dict[str, Any], reasoning: dict[str, Any], next_id: Callable[[], str],
+) -> list[dict[str, Any]]:
+    """Render top events with incoming causes; every tree edge must exist in the graph."""
+    graph = reasoning.get('subgraph') or {'nodes': [], 'edges': []}
+    matched_id = text_value(reasoning.get('nodeId'))
+    nodes = {
+        str(node['id']): node for node in graph['nodes']
+        if semantic_role_for_node(node) in {'fault_mode', 'phenomenon'}
+    }
+    anchors = fta_event_anchor_ids(graph, matched_id)
+    if not anchors:
+        name = inference_description(item)
+        return [build_fta_node(next_id(), '0', name, text_value(item.get('id')), None, False)]
+
+    incoming: dict[str, set[str]] = defaultdict(set)
+    outgoing: dict[str, set[str]] = defaultdict(set)
+    causal_types = fta_causal_relation_types()
+    for edge in graph['edges']:
+        source, target = str(edge['from']), str(edge['to'])
+        relation = edge.get('rawRelationType') or edge.get('relationType') or edge.get('label')
+        if source not in nodes or target not in nodes or relation not in causal_types:
+            continue
+        incoming[target].add(source)
+        outgoing[source].add(target)
+
+    def reachable(start_ids: set[str], adjacency: dict[str, set[str]]) -> set[str]:
+        visited = set(start_ids)
+        queue = deque(sorted(start_ids))
+        while queue:
+            for neighbor in sorted(adjacency.get(queue.popleft(), set()) - visited):
+                visited.add(neighbor)
+                queue.append(neighbor)
+        return visited
+
+    def event_order(node_id: str) -> tuple[str, str]:
+        return text_value(nodes[node_id].get('name')), node_id
+
+    # Choose each terminal strongly connected component. A cyclic component
+    # has no natural top event, so use its matched anchor or a stable member.
+    remaining = reachable(anchors, outgoing)
+    roots: list[str] = []
+    while remaining:
+        seed = min(remaining, key=event_order)
+        component = reachable({seed}, outgoing) & reachable({seed}, incoming)
+        remaining -= component
+        if not any(outgoing.get(node_id, set()) - component for node_id in component):
+            roots.append(min(component & anchors or component, key=event_order))
+
+    rendered = 0
+    cycle_edges: set[tuple[str, str]] = set()
+    node_limit = max(1, int(fault_query_config()['limits']['maxResultNodes']))
+
+    def render(node_id: str, parent: dict[str, Any] | None, ancestors: set[str]) -> dict[str, Any]:
+        nonlocal rendered
+        rendered += 1
+        if rendered > node_limit:
+            raise ValueError('FTA 故障树展开超过节点上限，请缩小查询范围或调整 FAULT_QUERY_MAX_RESULT_NODES。')
+        result = build_fta_node(
+            next_id(), parent['id'] if parent else '0', text_value(nodes[node_id].get('name')),
+            node_id, parent['fmeaId'] if parent else None, node_id in anchors,
         )
-        cursor['children'] = [child]
-        cursor = child
-    return root
+        path = ancestors | {node_id}
+        children = []
+        for cause_id in sorted(incoming.get(node_id, set()), key=event_order):
+            if cause_id in path:
+                cycle_edges.add((cause_id, node_id))
+                continue
+            # Use a per-path visited set: a shared cause belongs under each effect.
+            children.append(render(cause_id, result, path))
+        result['children'] = children or None
+        return result
+
+    trees = [render(root, None, set()) for root in sorted(roots, key=event_order)]
+    if cycle_edges:
+        current_app.logger.warning('FTA 因果图含环路，已截断 %s 条循环边。', len(cycle_edges))
+    return trees
 
 
 def build_fta_node(node_id: str, parent_id: str | int, name: str, fmea_id: Any, fmea_parent_id: Any, selected: bool) -> dict[str, Any]:
@@ -1213,30 +1604,55 @@ def build_fta_node(node_id: str, parent_id: str | int, name: str, fmea_id: Any, 
     }
 
 
-def infer_stage_node_name(reasoning: dict[str, Any], stage: str) -> str | None:
-    for step in reasoning.get('reasoningSteps', []):
-        if stage in str(step.get('stage', '')):
-            return step.get('nodeName')
-    return None
+def infer_fmea_results(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    for item in items:
+        text = build_inference_text(item)
+        records: list[dict[str, Any]] = []
+        if text:
+            try:
+                records = query_fmea_records_from_neo4j(text)
+            except Exception:
+                # Preserve the original endpoint's fallback response contract.
+                current_app.logger.exception('FMEA 索引查询失败')
+        print(
+            f'[FmeaInference] engine={FMEA_QUERY_ENGINE} textChars={len(text)} '
+            f'recordCount={len(records)}',
+            flush=True,
+        )
+        results.extend(build_fmea_result(item, record) for record in records or [{}])
+    return results
 
 
-def extract_check_value(checks: list[str], label: str) -> str | None:
-    for check in checks:
-        if label not in check:
-            continue
-        if '：' in check:
-            return check.rsplit('：', 1)[-1]
-        if ':' in check:
-            return check.rsplit(':', 1)[-1]
-    return None
+def infer_fta_results(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    sequence = 0
+
+    def next_id() -> str:
+        nonlocal sequence
+        sequence += 1
+        return str(sequence)
+
+    for item in items:
+        results.extend(build_fta_trees(item, run_local_reasoning(item), next_id))
+    return results
 
 
-def single_point_code(value: str | None) -> str | None:
-    if value == '是':
-        return 'A'
-    if value == '否':
-        return 'B'
-    return value
+def run_local_reasoning(item: dict[str, Any]) -> dict[str, Any]:
+    text = build_inference_text(item)
+    if not text:
+        return empty_query_result()
+
+    ranked, graph = query_fault_chain_from_neo4j(text, for_fta=True)
+    if not ranked:
+        return {**empty_query_result(), 'summary': '未在知识图谱中匹配到相关节点。'}
+
+    best = ranked[0]
+    return {
+        'nodeId': best['id'],
+        'matchedNode': best['name'],
+        'subgraph': graph,
+    }
 
 
 def get_driver():
@@ -1656,7 +2072,11 @@ def entity_entry_priority(query_text: str, node: dict[str, Any]) -> float:
     return subject_match if subject_match >= 0.75 else 0.0
 
 
-def recall_fault_candidates(session: Any, query_text: str, terms: list[str]) -> list[dict[str, Any]]:
+def recall_fault_candidates(
+    session: Any, query_text: str, terms: list[str], *,
+    index_name: str = FAULT_SEARCH_INDEX_NAME,
+    allowed_labels: set[str] | None = None,
+) -> list[dict[str, Any]]:
     limit = int(fault_query_config()['limits']['candidateTopK'])
     lucene_query = lucene_query_for_terms(terms)
     if not lucene_query:
@@ -1664,7 +2084,7 @@ def recall_fault_candidates(session: Any, query_text: str, terms: list[str]) -> 
     recall_query = '''
         CALL db.index.fulltext.queryNodes($indexName, $searchQuery, {limit: $limit})
         YIELD node, score
-        RETURN elementId(node) AS id, labels(node)[0] AS label,
+        RETURN elementId(node) AS id, labels(node)[0] AS label, labels(node) AS labels,
                properties(node) AS props, score
         ORDER BY score DESC
         LIMIT $limit
@@ -1682,7 +2102,7 @@ def recall_fault_candidates(session: Any, query_text: str, terms: list[str]) -> 
     for search_query, query_limit in query_specs:
         for record in session.run(
             recall_query,
-            indexName=FAULT_SEARCH_INDEX_NAME,
+            indexName=index_name,
             searchQuery=search_query,
             limit=query_limit,
         ).data():
@@ -1700,6 +2120,11 @@ def recall_fault_candidates(session: Any, query_text: str, terms: list[str]) -> 
     max_index_score = max((float(record.get('score') or 0.0) for record in records), default=1.0)
     variants = query_variants(query_text)
     for record in records:
+        if allowed_labels is not None:
+            matching_labels = allowed_labels.intersection(record.get('labels') or [record.get('label')])
+            if not matching_labels:
+                continue
+            record = {**record, 'label': sorted(matching_labels)[0]}
         if is_ontology_placeholder_record(record):
             continue
         node = build_node_view(record)
@@ -2659,9 +3084,13 @@ def find_fault_nodes_by_name(session: Any, name: str, preferred_node_id: str = '
 
 def build_fault_chain_for_focus(
     session: Any, node: dict[str, Any], query_text: str,
+    *, for_fta: bool = False,
 ) -> dict[str, Any]:
     node_id = node['id']
     graph = merge_all_direct_relations(session, {'nodes': [node], 'edges': []}, node_id)
+    if for_fta:
+        # The UI may select a single branch. FTA needs all causes and effects.
+        return fetch_fta_causal_graph(session, graph, node_id)
     if semantic_role_for_node(node) == 'fault_mode':
         graph = merge_causal_chains_for_focus(session, graph, node_id, query_text)
     display_graph = build_query_display_graph(graph, node_id, query_text)
@@ -2672,23 +3101,37 @@ def build_fault_chain_for_focus(
 def query_fault_chain_from_neo4j(
     query_text: str,
     preferred_node_id: str = '',
+    *,
+    fmea_only: bool = False,
+    for_fta: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     database = get_database()
-    with get_driver().session(database=database) as session:
-        name_lookup_started = time.perf_counter()
-        exact_matches = find_fault_nodes_by_name(session, query_text.strip(), preferred_node_id)
-        record_fault_chain_step('exact_name_lookup', name_lookup_started, candidates=len(exact_matches))
-        if exact_matches:
-            return exact_matches, build_fault_chain_for_focus(session, exact_matches[0], query_text)
+    if not fmea_only:
+        with get_driver().session(database=database) as session:
+            name_lookup_started = time.perf_counter()
+            exact_matches = find_fault_nodes_by_name(session, query_text.strip(), preferred_node_id)
+            record_fault_chain_step('exact_name_lookup', name_lookup_started, candidates=len(exact_matches))
+            if exact_matches:
+                return exact_matches, build_fault_chain_for_focus(session, exact_matches[0], query_text, for_fta=for_fta)
 
     normalize_started = time.perf_counter()
     terms = lightweight_query_terms(query_text)
     record_fault_chain_step('normalize', normalize_started, variants=len(query_variants(query_text)), terms=len(terms))
 
-    ensure_fault_search_index()
-    with get_driver().session(database=get_database()) as session:
+    if fmea_only:
+        ensure_fmea_search_index()
+    else:
+        ensure_fault_search_index()
+    with get_driver().session(database=database) as session:
         recall_started = time.perf_counter()
-        candidates = recall_fault_candidates(session, query_text, terms)
+        if fmea_only:
+            candidates = recall_fault_candidates(
+                session, query_text, terms,
+                index_name=FMEA_SEARCH_INDEX_NAME,
+                allowed_labels=FMEA_ENTITY_LABELS | FMEA_FAULT_LABELS,
+            )
+        else:
+            candidates = recall_fault_candidates(session, query_text, terms)
         record_fault_chain_step(
             'fulltext_recall',
             recall_started,
@@ -2698,6 +3141,12 @@ def query_fault_chain_from_neo4j(
 
         merge_started = time.perf_counter()
         candidates = list({item['id']: item for item in candidates}.values())
+        if fmea_only:
+            # Within the scoped index, an exact name must survive the expansion
+            # limit even when many products share the fault's subject.
+            full_name = query_text.strip().casefold()
+            exact = [item for item in candidates if text_value(item.get('name')).casefold() == full_name]
+            candidates = exact or candidates
         candidates.sort(key=lambda item: (
             -float(item.get('entityEntryPriority', 0.0)),
             -float(item.get('hybridRecallScore', 0.0)),
@@ -2750,16 +3199,24 @@ def query_fault_chain_from_neo4j(
         candidate['score'] = confidence_ratio_to_percent(
             1.0 if candidate.get('exactTextMatch') else min(candidate['faultChainScore'], 0.99)
         )
-    # Pick the displayed winner before expanding its chain. Break ties on the
-    # unrounded ranking signals so equal percentages retain their relevance order.
-    entries.sort(key=lambda item: (
-        -top_match_confidence(query_text, item),
-        *(direction * float(item.get(field, 0.0)) for field, direction in FAULT_CHAIN_RANK_CRITERIA),
-        item.get('name', ''),
-        item['id'],
-    ))
-    with get_driver().session(database=database) as session:
-        build_fault_chain_for_focus(session, entries[0], query_text)
+    # Interactive queries use displayed confidence first. Inference keeps the
+    # product context ahead of similarly named faults in unrelated equipment.
+    def rank_key(item):
+        confidence = () if fmea_only or for_fta else (-top_match_confidence(query_text, item),)
+        return (
+            *confidence,
+            *(direction * float(item.get(field, 0.0)) for field, direction in FAULT_CHAIN_RANK_CRITERIA),
+            item.get('name', ''),
+            item['id'],
+        )
+
+    entries.sort(key=rank_key)
+    # FMEA reads its own local context for the selected machine or system.
+    if not fmea_only:
+        with get_driver().session(database=database) as session:
+            focused = build_fault_chain_for_focus(session, entries[0], query_text, for_fta=for_fta)
+            if for_fta:
+                graph = focused
     record_fault_chain_step('candidate_sort', sort_started, candidates=len(entries), paths=path_count)
     return entries, graph
 
@@ -3960,6 +4417,9 @@ def rank_nodes_with_project_bert(
 def get_project_bert_encoder() -> tuple[Any, Any, str, str]:
     try:
         import torch
+        from kg_tool.text_runtime import prepare_text_transformers
+
+        prepare_text_transformers()
         from transformers import AutoModel, AutoTokenizer
     except Exception as exc:
         raise FaultQueryBertError(

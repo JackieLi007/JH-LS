@@ -24,11 +24,9 @@ if KG_HF_OFFLINE:
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
     os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
 
-from sentence_transformers import SentenceTransformer
-from transformers import AutoModel, AutoTokenizer
-
 from kg_tool.models import Graph, Node
 from kg_tool.progress import report_work, stage_listener
+from kg_tool.text_runtime import prepare_text_transformers
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -182,16 +180,18 @@ def _mean_pool(last_hidden_state: torch.Tensor, attention_mask: torch.Tensor) ->
     return summed / counts
 
 
-def _load_auto_model(model_source: str, local_only: bool, device: str) -> AutoModel:
+def _load_auto_model(model_source: str, local_only: bool, device: str) -> torch.nn.Module:
+    from transformers import AutoModel
+
     load_kwargs: dict[str, object] = {"local_files_only": local_only}
     try:
         load_kwargs["low_cpu_mem_usage"] = True
         if device == "cuda":
-            load_kwargs["torch_dtype"] = torch.float16
+            load_kwargs["dtype"] = torch.float16
         model = AutoModel.from_pretrained(model_source, **load_kwargs)
     except TypeError:
         load_kwargs.pop("low_cpu_mem_usage", None)
-        load_kwargs.pop("torch_dtype", None)
+        load_kwargs.pop("dtype", None)
         model = AutoModel.from_pretrained(model_source, **load_kwargs)
     return model.to(device)
 
@@ -210,6 +210,9 @@ class BertTextEncoder:
         model_source = resolve_local_model_path(model_name) or model_name
         local_only = KG_HF_OFFLINE or model_source != model_name
         try:
+            prepare_text_transformers()
+            from transformers import AutoTokenizer
+
             self.tokenizer = AutoTokenizer.from_pretrained(model_source, local_files_only=local_only)
             self.model = _load_auto_model(model_source, local_only=local_only, device=self.device)
             self.model.eval()
@@ -306,6 +309,9 @@ class SentenceBertEncoder:
         model_source = resolve_local_model_path(self.model_name) or self.model_name
         local_only = KG_HF_OFFLINE or model_source != self.model_name
         try:
+            prepare_text_transformers()
+            from sentence_transformers import SentenceTransformer
+
             self.model = SentenceTransformer(model_source, device=self.device, local_files_only=local_only)
             self.model[-1].register_forward_hook(_count_index_batch)
         except Exception as exc:

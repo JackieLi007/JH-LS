@@ -1,224 +1,296 @@
 from __future__ import annotations
 
 import argparse
+import codecs
+import csv
+import io
 import json
-import os
+import re
+import runpy
 import sys
 import zipfile
-from difflib import SequenceMatcher
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib import error as urlerror
+from urllib import parse as urlparse
 from urllib import request as urlrequest
 from xml.sax.saxutils import escape
 
 
+# 在引号内填写 .xlsx、.csv 或 .txt 路径，也可运行时传入。
+INPUT_FILE = r''
+# auto 自动识别，表格两列都有时优先设备名称。
+# device 读取“设备名称”列，symptom 读取“故障现象”列，txt 每行一条。
+INPUT_MODE = 'auto'
+# 留空使用后端默认图谱。运行 --list-graphs 可查看各图谱的数据库名。
+GRAPH_DATABASE = ''
+TABLE_COLUMNS = {'device': '设备名称', 'symptom': '故障现象'}
+INPUT_LABELS = {**TABLE_COLUMNS, 'txt': '输入内容'}
 PROJECT_ROOT = Path(__file__).resolve().parent
 TOP_COUNT = 5
-SNAPSHOT_PATH = PROJECT_ROOT / 'artifacts' / 'neo4j_index' / 'graph_snapshot.json'
-DEFAULT_API_URL = 'http://127.0.0.1:5000/api/query'
-
-FAULT_CHAIN_RELATION_LABELS = {
-    'HAS_FAILURE_MODE',
-    'HAS',
-    'INCLUDE',
-    'LEADS_TO',
-    'LEVEL_CLASSIFICATION',
-    'OCCURRENCE_STAGE',
-    'PROBABILITY',
-    'SOLUTION',
-    'YES_OR_NO',
-    '故障模式',
-    '具有故障模式',
-    '存在故障',
-    '有',
-    '包含',
-    '导致',
-    '严酷度等级',
-    '发生阶段',
-    '发生概率',
-    '设计措施',
-    '是否单点',
-}
-
-ONTOLOGY_PLACEHOLDER_NODE_NAMES = {
-    '总体',
-    '总体功能',
-    '总体级故障模式',
-    '总体级故障现象',
-    '系统',
-    '系统功能',
-    '系统级故障模式',
-    '系统级故障现象',
-    '单机',
-    '单机功能',
-    '单机级故障模式',
-    '单机级故障现象',
-    '组件',
-    '零部组件',
-    '零部组件功能',
-    '组件级故障模式',
-    '组件级故障现象',
-    '功能',
-    '属性',
-    '发生阶段',
-    '是否单点',
-    '严酷度等级',
-    '发生概率',
-    '设计措施',
-}
+DEFAULT_API_URL = 'http://127.0.0.1:5001/api/query'
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description='批量读取 TXT 查询，输出每条查询在知识库中的 Top5 节点到 Excel。',
+        description='按设备名称、故障现象或 TXT 文本逐条调用 /api/query，导出 Top5 到 Excel。',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            '示例\n'
+            '  %(prog)s 清单.xlsx --mode device\n'
+            '  %(prog)s 清单.xlsx --mode symptom\n'
+            '  %(prog)s --txt 查询.txt\n'
+            '  %(prog)s --device "1号泵"\n'
+            '  %(prog)s --symptom "通电后阀门打不开"\n'
+        ),
     )
     parser.add_argument(
         'input',
         nargs='?',
-        default='queries.txt',
-        help='输入 TXT 文件路径，默认 queries.txt；每行一条查询。也可传入 - 从标准输入读取。',
+        help='输入 .xlsx、.csv 或 .txt 路径，省略时使用脚本顶部的 INPUT_FILE。传入 - 从标准输入逐行读取。',
     )
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        '--mode', default=INPUT_MODE, metavar='{auto,device,symptom,txt}',
+        help='device 取“设备名称”，symptom 取“故障现象”，txt 每行一条。也可填中文列名。auto 自动识别，两列都有时选设备名称。',
+    )
+    source.add_argument('--device', action='append', metavar='名称', help='直接查询设备名称，可重复传入。')
+    source.add_argument('--symptom', action='append', metavar='描述', help='直接查询故障现象，可重复传入。')
+    source.add_argument('--txt', metavar='路径', help='读取 TXT 文件，每行一条查询。')
+    parser.add_argument('--sheet', help='Excel 工作表名称，默认读取第一张工作表。')
+    parser.add_argument(
+        '--graph', '--database', dest='graph_database', default=GRAPH_DATABASE,
+        help='要查询的图谱数据库名，默认使用 GRAPH_DATABASE，留空使用后端默认图谱。',
+    )
+    parser.add_argument('--list-graphs', action='store_true', help='列出图谱和数据库名后退出，无需提供输入文件。')
     parser.add_argument(
         '-o',
         '--output',
         default='',
-        help='输出 .xlsx 文件路径；默认生成在输入文件同目录，文件名为 <输入文件名>_top5.xlsx。',
-    )
-    llm_group = parser.add_mutually_exclusive_group()
-    llm_group.add_argument(
-        '--use-llm',
-        dest='use_llm',
-        action='store_true',
-        default=True,
-        help='启用大模型优先的故障链查询；默认启用。',
-    )
-    llm_group.add_argument(
-        '--no-llm',
-        dest='use_llm',
-        action='store_false',
-        help='关闭大模型，直接走 BERT/本地规则兜底。',
-    )
-    parser.add_argument(
-        '--fault-chain',
-        action='store_true',
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        '--all-nodes',
-        action='store_true',
-        help='改为全知识库节点检索；默认使用故障链查询。',
+        help='输出 .xlsx 路径，默认在输入文件同目录生成 <文件名>_top5.xlsx，故障现象列另存为 <文件名>_故障现象_top5.xlsx。',
     )
     parser.add_argument(
         '--api-url',
         default=DEFAULT_API_URL,
-        help=f'后端故障链查询接口，默认 {DEFAULT_API_URL}；传空字符串可跳过 API。',
+        help=f'当前查询接口地址，默认 {DEFAULT_API_URL}。如果只传服务根地址，会自动补全 /api/query。',
     )
     parser.add_argument(
         '--api-timeout',
         type=float,
-        default=20.0,
-        help='单条查询请求后端 API 的超时时间，单位秒，默认 20。',
+        default=60.0,
+        help='每条查询的超时时间，单位秒，默认 60。',
     )
     parser.add_argument(
         '--detail',
         action='store_true',
-        help='Top1-Top5 单元格中追加层级、所属对象和分数。',
+        help='Top1-Top5 单元格中追加节点 ID、匹配方式、层级、所属对象、分数、置信度和命中关键词。',
     )
-    return parser.parse_args()
+
+    # 兼容旧脚本参数。当前脚本统一走后端 /api/query，以下参数不再改变行为。
+    parser.add_argument('--use-llm', action='store_true', default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--no-llm', action='store_true', default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--fault-chain', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--all-nodes', action='store_true', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.device or args.symptom or args.txt is not None:
+        if args.input is not None or args.sheet:
+            parser.error('--device、--symptom、--txt 不能与位置参数中的文件路径或 --sheet 同时使用。')
+        if args.txt is not None:
+            args.input, args.mode = args.txt, 'txt'
+    elif args.input is None:
+        args.input = INPUT_FILE
+    return args
 
 
-def read_queries(input_arg: str) -> list[str]:
-    if input_arg == '-':
-        content = sys.stdin.read()
+def read_query_source(input_arg: str, sheet_name: str | None = None, mode: str = 'auto') -> tuple[str, list[str]]:
+    """返回实际使用的输入模式和按原顺序提取的查询，保留重复项。"""
+    mode = mode.strip().lower()
+    mode = {'设备': 'device', '设备名称': 'device', '故障现象': 'symptom'}.get(mode, mode)
+    if mode != 'auto' and mode not in INPUT_LABELS:
+        raise ValueError('请选择 auto、device（设备名称）、symptom（故障现象）或 txt。')
+
+    path = Path(input_arg)
+    if input_arg != '-' and not path.is_file():
+        raise FileNotFoundError(f'输入文件不存在：{path}')
+
+    suffix = path.suffix.lower()
+    if input_arg == '-' or suffix == '.txt':
+        if mode not in ('auto', 'txt'):
+            raise ValueError('TXT 每行一条查询，请使用 auto 或 txt 模式。')
+        content = sys.stdin.read() if input_arg == '-' else read_text_with_fallback(path)
+        return 'txt', [line.strip() for line in content.splitlines() if line.strip()]
+    if mode == 'txt':
+        raise ValueError('txt 模式需要 .txt 文件。')
+
+    if suffix == '.xlsx':
+        # 复用项目的 Excel 解析器，按列标读取，避免空单元格导致列错位。
+        parser = runpy.run_path(str(PROJECT_ROOT / 'Rocket Fault' / 'import_fault_graph.py'))
+        rows = parser['read_xlsx_rows'](path, sheet_name)
+    elif suffix == '.csv':
+        reader = csv.reader(io.StringIO(read_text_with_fallback(path), newline=None))
+        rows = (dict(enumerate(row)) for row in reader)
     else:
-        input_path = Path(input_arg)
-        if not input_path.exists():
-            raise FileNotFoundError(f'输入文件不存在：{input_path}')
-        content = read_text_with_fallback(input_path)
+        raise ValueError('请使用 .xlsx、.csv 或 .txt 文件。')
 
-    queries = [line.strip() for line in content.splitlines()]
-    return [query for query in queries if query]
+    wanted = TABLE_COLUMNS if mode == 'auto' else {mode: TABLE_COLUMNS[mode]}
+    for row in rows:
+        headers = {key: ''.join(value.split()) for key, value in row.items()}
+        for selected, label in wanted.items():
+            columns = [key for key, value in headers.items() if value == label]
+            if len(columns) > 1:
+                raise ValueError(f'表格中有多个“{label}”列，请指定唯一的列名。')
+            if columns:
+                values = (entry.get(columns[0], '').strip() for entry in rows)
+                return selected, [value for value in values if value]
+    expected = '或'.join(f'“{label}”' for label in wanted.values())
+    raise ValueError(f'表格中未找到{expected}列，请检查表头或工作表。')
+
+
+def read_queries(input_arg: str, sheet_name: str | None = None, mode: str = 'auto') -> list[str]:
+    return read_query_source(input_arg, sheet_name, mode)[1]
 
 
 def read_text_with_fallback(path: Path) -> str:
-    last_error: UnicodeDecodeError | None = None
-    for encoding in ('utf-8-sig', 'utf-8', 'gb18030'):
+    data = path.read_bytes()
+    # Windows 生成的 Unicode 文本可带 UTF-16 字节序标记。
+    is_utf16 = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    encodings = ('utf-16',) if is_utf16 else ('utf-8-sig', 'gb18030')
+    for encoding in encodings:
         try:
-            return path.read_text(encoding=encoding)
-        except UnicodeDecodeError as exc:
-            last_error = exc
-    raise UnicodeDecodeError(
-        last_error.encoding if last_error else 'unknown',
-        last_error.object if last_error else b'',
-        last_error.start if last_error else 0,
-        last_error.end if last_error else 0,
-        f'无法按 utf-8-sig、utf-8 或 gb18030 读取文本：{path}',
-    )
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f'无法读取 {path}，请将文本保存为 UTF-8、带 BOM 的 UTF-16 或 GB18030。')
 
 
-def default_output_path(input_arg: str) -> Path:
+def default_output_path(input_arg: str | None, mode: str = 'device') -> Path:
+    if input_arg is None:
+        return Path(f'{INPUT_LABELS[mode]}_top5.xlsx')
     if input_arg == '-':
         return PROJECT_ROOT / 'query_top5_results.xlsx'
     input_path = Path(input_arg)
-    return input_path.with_name(f'{input_path.stem}_top5.xlsx')
+    suffix = '_故障现象' if mode == 'symptom' else ''
+    return input_path.with_name(f'{input_path.stem}{suffix}_top5.xlsx')
 
 
 def normalize_api_url(raw_url: str) -> str:
-    value = str(raw_url or '').strip().rstrip('/')
+    value = str(raw_url or '').strip()
     if not value:
-        return ''
-    if value.endswith('/api/query'):
-        return value
-    return f'{value}/api/query'
+        raise ValueError('api-url 不能为空')
+
+    parsed = urlparse.urlsplit(value)
+    path = parsed.path.rstrip('/')
+    if path.endswith('/api/query'):
+        new_path = path
+    elif path.endswith('/api'):
+        new_path = f'{path}/query'
+    else:
+        new_path = f'{path}/api/query'
+    return parsed._replace(path=new_path).geturl()
 
 
-def build_result_rows_from_api(
-    queries: list[str],
-    api_url: str,
-    timeout: float,
-    detail: bool,
+def list_graphs(api_url: str, timeout: float) -> None:
+    payload = request_json(urlparse.urljoin(api_url, 'graphs'), None, timeout)
+    graphs = payload.get('graphs')
+    if not isinstance(graphs, list):
+        raise RuntimeError('图谱列表响应缺少 graphs，请检查后端地址和版本。')
+    if not graphs:
+        print('暂无已登记图谱，请先在图谱构建页面创建图谱。')
+        return
+    print('数据库名（--graph）\t图谱名称\t状态')
+    for graph in graphs:
+        database = graph['database']
+        status = '不可用' if graph.get('available') is False else '可用'
+        if database == payload.get('defaultDatabase'):
+            status += '（默认）'
+        print(f"{database}\t{graph.get('name') or database}\t{status}")
+
+
+def build_result_rows(
+    queries: list[str], api_url: str, timeout: float, detail: bool, graph_database: str = '',
+    *, input_label: str = '设备名称',
 ) -> list[list[str]]:
-    rows = [['输入内容', 'top1', 'top2', 'top3', 'top4', 'top5']]
+    rows = [[input_label, 'top1', 'top2', 'top3', 'top4', 'top5']]
     total = len(queries)
     for index, query in enumerate(queries, start=1):
-        top_matches = query_fault_chain_api(api_url, query, timeout)[:TOP_COUNT]
+        top_matches = query_current_api(api_url, query, timeout, graph_database)
         top_values = [format_match(match, detail) for match in top_matches]
         top_values.extend([''] * (TOP_COUNT - len(top_values)))
         rows.append([query, *top_values])
+
         top1 = top_values[0] if top_values else ''
         print(f'[{index}/{total}] {query} -> {top1 or "未匹配"}', flush=True)
     return rows
 
 
-def query_fault_chain_api(api_url: str, query: str, timeout: float) -> list[dict[str, Any]]:
-    body = json.dumps({'text': query}, ensure_ascii=False).encode('utf-8')
-    req = urlrequest.Request(
-        api_url,
-        data=body,
-        headers={'Content-Type': 'application/json'},
-        method='POST',
-    )
+def query_current_api(api_url: str, query: str, timeout: float, graph_database: str = '') -> list[dict[str, Any]]:
+    # 各行独立查询，没有前端已选中的节点，不传 preferredNodeId。
+    payload = request_json(api_url, {'text': query}, timeout, graph_database)
+    result = payload.get('result')
+    if not isinstance(result, dict):
+        raise RuntimeError(payload.get('message') or '查询响应缺少 result，请检查接口地址。')
+
+    raw_matches = result.get('topMatches')
+    if isinstance(raw_matches, list):
+        return normalize_match_list(raw_matches)
+
+    # 兼容异常兜底：如果后端只返回了当前命中节点，也输出为 top1。
+    matched_node = str(result.get('matchedNode') or '').strip()
+    if matched_node:
+        return [{
+            'rank': 1,
+            'id': str(result.get('nodeId') or '').strip(),
+            'name': matched_node,
+            'level': str(result.get('matchedLabel') or '').strip(),
+            'owner': '',
+            'score': '',
+            'confidence': '',
+            'matchedKeywords': result.get('matchedKeywords') if isinstance(result.get('matchedKeywords'), list) else [],
+        }]
+    return []
+
+
+def request_json(
+    api_url: str, body: dict[str, Any] | None, timeout: float, graph_database: str = '',
+) -> dict[str, Any]:
+    req = urlrequest.Request(api_url)
+    if body is not None:
+        req.data = json.dumps(body, ensure_ascii=False).encode('utf-8')
+        req.add_header('Content-Type', 'application/json')
+    if graph_database:
+        if not re.fullmatch(r'[A-Za-z][A-Za-z0-9._-]{0,62}', graph_database):
+            raise ValueError('请使用 --list-graphs 列出的数据库名指定图谱。')
+        req.add_header('X-KG-Database', graph_database)
+
     try:
         with urlrequest.urlopen(req, timeout=timeout) as response:
             payload = json.loads(response.read().decode('utf-8'))
+            if not isinstance(payload, dict):
+                raise RuntimeError('后端 API 未返回 JSON 对象。')
+            if payload.get('success') is False:
+                raise RuntimeError(payload.get('message') or payload.get('error') or '后端查询失败')
+            return payload
     except urlerror.HTTPError as exc:
-        error_body = exc.read().decode('utf-8', errors='replace')
+        raw = exc.read().decode('utf-8', errors='replace')
         try:
-            payload = json.loads(error_body)
+            payload = json.loads(raw)
         except json.JSONDecodeError:
-            raise RuntimeError(f'后端 API 返回 HTTP {exc.code}: {error_body}') from exc
+            raise RuntimeError(f'后端 API 返回 HTTP {exc.code}: {raw}') from exc
+
+        message = ''
+        if isinstance(payload, dict):
+            message = payload.get('message') or payload.get('error')
+            result = payload.get('result')
+            # 只有查询接口返回空候选的 404 表示未匹配，其他 404 应提示接口错误。
+            if (body is not None and exc.code == 404 and payload.get('code') == 404
+                    and isinstance(result, dict) and result.get('topMatches') == []):
+                return payload
+        raise RuntimeError(f'后端 API 返回 HTTP {exc.code}: {message or raw}') from exc
     except urlerror.URLError as exc:
         raise RuntimeError(f'无法连接后端 API：{exc.reason}') from exc
-
-    result = payload.get('result') if isinstance(payload, dict) else None
-    if not isinstance(result, dict):
-        return []
-    raw_matches = result.get('topMatches')
-    if not isinstance(raw_matches, list):
-        return []
-    return normalize_match_list(raw_matches)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError('后端 API 返回内容不是合法 JSON') from exc
 
 
 def normalize_match_list(raw_matches: list[Any]) -> list[dict[str, Any]]:
@@ -226,15 +298,18 @@ def normalize_match_list(raw_matches: list[Any]) -> list[dict[str, Any]]:
     for index, raw_match in enumerate(raw_matches[:TOP_COUNT], start=1):
         if not isinstance(raw_match, dict):
             continue
+
         name = str(raw_match.get('name') or raw_match.get('matchedNode') or '').strip()
         if not name:
             continue
+
         matches.append({
-            'rank': int(raw_match.get('rank') or index),
+            'rank': safe_int(raw_match.get('rank'), index),
             'id': str(raw_match.get('id') or raw_match.get('nodeId') or '').strip(),
             'name': name,
-            'level': str(raw_match.get('level') or '').strip(),
+            'level': str(raw_match.get('level') or raw_match.get('matchedLabel') or '').strip(),
             'owner': str(raw_match.get('owner') or '').strip(),
+            'ranking': raw_match.get('ranking') if isinstance(raw_match.get('ranking'), dict) else {},
             'score': raw_match.get('score') if raw_match.get('score') not in (None, '') else '',
             'confidence': raw_match.get('confidence') if raw_match.get('confidence') not in (None, '') else '',
             'matchedKeywords': raw_match.get('matchedKeywords') if isinstance(raw_match.get('matchedKeywords'), list) else [],
@@ -242,474 +317,44 @@ def normalize_match_list(raw_matches: list[Any]) -> list[dict[str, Any]]:
     return matches
 
 
-def load_query_backend(use_llm: bool) -> Any | None:
-    if str(PROJECT_ROOT) not in sys.path:
-        sys.path.insert(0, str(PROJECT_ROOT))
-
-    load_env_files()
-    os.environ['FAULT_QUERY_LLM_ENABLED'] = '1' if use_llm else '0'
-
+def safe_int(value: Any, default: int) -> int:
     try:
-        from backend import app as fault_app
-    except Exception as exc:
-        print(f'后端查询模块不可用，改用脚本内置检索：{exc}', flush=True)
-        return None
-
-    return fault_app
-
-
-def load_env_files() -> None:
-    for env_path in (PROJECT_ROOT / '.env', PROJECT_ROOT / 'backend' / '.env'):
-        if not env_path.exists():
-            continue
-        for raw_line in env_path.read_text(encoding='utf-8').splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith('#') or '=' not in line:
-                continue
-            key, value = line.split('=', 1)
-            key = key.strip().lstrip('\ufeff')
-            value = value.strip().strip('"').strip("'")
-            if key and key not in os.environ:
-                os.environ[key] = value
-
-
-def fetch_graph(fault_app: Any | None) -> dict[str, list[dict[str, Any]]]:
-    if fault_app is not None:
-        return fetch_graph_readonly(fault_app)
-    return fetch_graph_standalone()
-
-
-def fetch_graph_readonly(fault_app: Any) -> dict[str, list[dict[str, Any]]]:
-    with fault_app.get_driver().session(database=fault_app.get_database()) as session:
-        node_records = session.run(
-            'MATCH (n) '
-            'RETURN elementId(n) AS id, labels(n)[0] AS label, properties(n) AS props '
-            'ORDER BY label, coalesce(n.owner, ""), coalesce(n.name, "")',
-        ).data()
-        edge_records = session.run(
-            'MATCH (a)-[r]->(b) '
-            'RETURN elementId(a) AS source, type(r) AS relation, elementId(b) AS target '
-            'ORDER BY relation',
-        ).data()
-
-    nodes = [
-        fault_app.build_node_view(record)
-        for record in node_records
-        if not fault_app.is_ontology_placeholder_record(record)
-    ]
-    visible_node_ids = {node['id'] for node in nodes}
-    edges = [
-        fault_app.build_edge_view(record)
-        for record in edge_records
-        if record.get('source') in visible_node_ids and record.get('target') in visible_node_ids
-    ]
-    return {'nodes': nodes, 'edges': edges}
-
-
-def fetch_graph_standalone() -> dict[str, list[dict[str, Any]]]:
-    load_env_files()
-    try:
-        return fetch_graph_from_neo4j_driver()
-    except Exception as exc:
-        print(f'Neo4j 直连不可用，改用本地快照：{exc}', flush=True)
-        return fetch_graph_from_snapshot(SNAPSHOT_PATH)
-
-
-def fetch_graph_from_neo4j_driver() -> dict[str, list[dict[str, Any]]]:
-    try:
-        from neo4j import GraphDatabase
-    except Exception as exc:
-        raise RuntimeError('当前 Python 环境缺少 neo4j 驱动') from exc
-
-    uri = os.environ.get('NEO4J_URI', 'bolt://127.0.0.1:7687')
-    username = os.environ.get('NEO4J_USERNAME', 'neo4j')
-    password = os.environ.get('NEO4J_PASSWORD', '').strip() or '12345678'
-    database = os.environ.get('NEO4J_DATABASE', '').strip() or None
-
-    driver = GraphDatabase.driver(uri, auth=(username, password))
-    try:
-        with driver.session(database=database) as session:
-            node_records = session.run(
-                'MATCH (n) '
-                'RETURN elementId(n) AS id, labels(n)[0] AS label, properties(n) AS props '
-                'ORDER BY label, coalesce(n.owner, ""), coalesce(n.name, "")',
-            ).data()
-            edge_records = session.run(
-                'MATCH (a)-[r]->(b) '
-                'RETURN elementId(a) AS source, type(r) AS relation, elementId(b) AS target '
-                'ORDER BY relation',
-            ).data()
-    finally:
-        driver.close()
-
-    nodes = [
-        build_node_view_standalone(record)
-        for record in node_records
-        if not is_ontology_placeholder_record_standalone(record)
-    ]
-    visible_node_ids = {node['id'] for node in nodes}
-    edges = [
-        build_edge_view_standalone(record)
-        for record in edge_records
-        if record.get('source') in visible_node_ids and record.get('target') in visible_node_ids
-    ]
-    return {'nodes': nodes, 'edges': edges}
-
-
-def fetch_graph_from_snapshot(path: Path) -> dict[str, list[dict[str, Any]]]:
-    if not path.exists():
-        raise FileNotFoundError(f'未找到 Neo4j 快照文件：{path}')
-    data = json.loads(path.read_text(encoding='utf-8'))
-    raw_nodes = data.get('nodes') if isinstance(data.get('nodes'), list) else []
-    raw_edges = data.get('edges') if isinstance(data.get('edges'), list) else []
-
-    nodes = [build_node_view_from_snapshot(item) for item in raw_nodes if isinstance(item, dict)]
-    visible_node_ids = {node['id'] for node in nodes}
-    edges = [
-        build_edge_view_from_snapshot(item)
-        for item in raw_edges
-        if isinstance(item, dict)
-        and item.get('source') in visible_node_ids
-        and item.get('target') in visible_node_ids
-    ]
-    return {'nodes': nodes, 'edges': edges}
-
-
-def build_node_view_standalone(record: dict[str, Any]) -> dict[str, Any]:
-    label = str(record.get('label') or '').strip()
-    props = record.get('props') if isinstance(record.get('props'), dict) else {}
-    name = str(props.get('name') or props.get('owner') or label or record.get('id') or '').strip()
-    owner = str(props.get('owner') or '').strip()
-    raw_text = str(props.get('raw_text') or props.get('rawText') or '').strip()
-    key = str(props.get('key') or '').strip()
-    return {
-        'id': str(record.get('id') or '').strip(),
-        'name': name,
-        'label': label,
-        'level': label,
-        'type': label,
-        'owner': owner,
-        'rawText': raw_text,
-        'key': key,
-        'description': raw_text or key or f'{label}节点：{name}',
-        'status': label,
-    }
-
-
-def build_node_view_from_snapshot(item: dict[str, Any]) -> dict[str, Any]:
-    props = item.get('attributes') if isinstance(item.get('attributes'), dict) else {}
-    labels = props.get('_labels') if isinstance(props.get('_labels'), list) else []
-    label = str(labels[0] if labels else item.get('type') or '').strip()
-    name = str(item.get('name') or props.get('name') or props.get('owner') or label or item.get('id') or '').strip()
-    owner = str(props.get('owner') or '').strip()
-    raw_text = str(props.get('raw_text') or props.get('rawText') or item.get('description') or '').strip()
-    key = str(props.get('key') or '').strip()
-    return {
-        'id': str(item.get('id') or '').strip(),
-        'name': name,
-        'label': label,
-        'level': label,
-        'type': str(item.get('type') or label).strip(),
-        'owner': owner,
-        'rawText': raw_text,
-        'key': key,
-        'description': str(item.get('description') or raw_text or key or f'{label}节点：{name}'),
-        'status': label,
-    }
-
-
-def build_edge_view_standalone(record: dict[str, Any]) -> dict[str, Any]:
-    relation = str(record.get('relation') or '').strip()
-    return {
-        'from': str(record.get('source') or '').strip(),
-        'to': str(record.get('target') or '').strip(),
-        'label': relation,
-        'relationType': relation,
-        'rawRelationType': relation,
-        'strength': 'normal',
-    }
-
-
-def build_edge_view_from_snapshot(item: dict[str, Any]) -> dict[str, Any]:
-    attrs = item.get('attributes') if isinstance(item.get('attributes'), dict) else {}
-    relation = str(attrs.get('_neo4j_type') or item.get('type') or '').strip()
-    return {
-        'from': str(item.get('source') or '').strip(),
-        'to': str(item.get('target') or '').strip(),
-        'label': relation,
-        'relationType': relation,
-        'rawRelationType': relation,
-        'strength': 'normal',
-    }
-
-
-def is_ontology_placeholder_record_standalone(record: dict[str, Any]) -> bool:
-    label = str(record.get('label') or '').strip()
-    props = record.get('props') if isinstance(record.get('props'), dict) else {}
-    name = str(props.get('name') or props.get('owner') or label).strip()
-    owner = str(props.get('owner') or '').strip()
-    raw_text = str(props.get('raw_text') or '').strip()
-    key = str(props.get('key') or '').strip()
-    return (
-        not owner
-        and not raw_text
-        and not key
-        and name in ONTOLOGY_PLACEHOLDER_NODE_NAMES
-        and (name == label or label in ONTOLOGY_PLACEHOLDER_NODE_NAMES)
-    )
-
-
-def build_result_rows(
-    queries: list[str],
-    graph: dict[str, list[dict[str, Any]]],
-    fault_app: Any | None,
-    detail: bool,
-    fault_chain: bool,
-) -> list[list[str]]:
-    rows = [['输入内容', 'top1', 'top2', 'top3', 'top4', 'top5']]
-    total = len(queries)
-    for index, query in enumerate(queries, start=1):
-        ranked = rank_query_nodes(query, graph, fault_app, fault_chain)
-        top_matches = build_top_matches(query, ranked, fault_app)[:TOP_COUNT]
-        top_values = [format_match(match, detail) for match in top_matches]
-        top_values.extend([''] * (TOP_COUNT - len(top_values)))
-        rows.append([query, *top_values])
-        top1 = top_values[0] if top_values else ''
-        print(f'[{index}/{total}] {query} -> {top1 or "未匹配"}', flush=True)
-    return rows
-
-
-def rank_query_nodes(
-    query: str,
-    graph: dict[str, list[dict[str, Any]]],
-    fault_app: Any | None,
-    fault_chain: bool,
-) -> list[dict[str, Any]]:
-    if fault_app is not None:
-        if fault_chain:
-            ranked = fault_app.rank_fault_chain_query_nodes(query, graph)
-            if ranked:
-                return ranked
-            return []
-        candidates = fault_app.semantic_candidate_pool(graph['nodes'])
-        ranked = fault_app.rank_nodes_with_local_similarity(query, candidates)
-        if ranked:
-            return ranked
-        return [{**node, 'score': 1} for node in candidates[:TOP_COUNT]]
-
-    if fault_chain:
-        return rank_fault_chain_nodes_standalone(query, graph)
-
-    ranked = rank_nodes_standalone(query, graph['nodes'])
-    if ranked:
-        return ranked
-    return []
-
-
-def rank_fault_chain_nodes_standalone(
-    query: str,
-    graph: dict[str, list[dict[str, Any]]],
-) -> list[dict[str, Any]]:
-    ranked = rank_nodes_standalone(query, graph['nodes'])
-    if not ranked:
-        return []
-
-    connected_ids = fault_chain_connected_node_ids_standalone(graph)
-    connected_failures = [
-        node for node in ranked
-        if node.get('id') in connected_ids and is_failure_mode_node_standalone(node)
-    ]
-    if connected_failures:
-        return connected_failures
-
-    failures = [node for node in ranked if is_failure_mode_node_standalone(node)]
-    if failures:
-        return failures
-    return ranked
-
-
-def fault_chain_connected_node_ids_standalone(graph: dict[str, list[dict[str, Any]]]) -> set[str]:
-    ids: set[str] = set()
-    for edge in graph['edges']:
-        if not is_fault_chain_edge_standalone(edge):
-            continue
-        ids.add(str(edge.get('from') or ''))
-        ids.add(str(edge.get('to') or ''))
-    return {item for item in ids if item}
-
-
-def is_fault_chain_edge_standalone(edge: dict[str, Any]) -> bool:
-    relation = str(edge.get('relationType') or edge.get('label') or edge.get('rawRelationType') or '').strip()
-    return relation in FAULT_CHAIN_RELATION_LABELS
-
-
-def is_failure_mode_node_standalone(node: dict[str, Any]) -> bool:
-    fields = ('type', 'level', 'label', 'name', 'description', 'rawText', 'key')
-    text = ''.join(str(node.get(field, '')) for field in fields)
-    return (
-        '故障模式' in text
-        or '故障现象' in text
-        or str(node.get('type') or '') in {'root-cause', 'fault', 'impact'}
-    )
-
-
-def rank_nodes_standalone(query: str, nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    variants = query_variants_standalone(query)
-    terms = expanded_query_terms_standalone(variants)
-    ranked = []
-    for node in nodes:
-        score = local_node_match_score_standalone(node, variants, terms)
-        ranked.append({**node, 'score': max(1, score)})
-    ranked.sort(key=lambda item: (-int(item.get('score') or 0), item.get('name', '')))
-    return ranked
-
-
-def local_node_match_score_standalone(node: dict[str, Any], variants: list[str], terms: set[str]) -> int:
-    name = normalize_text(str(node.get('name') or ''))
-    corpus = node_corpus_standalone(node)
-    score = 0
-
-    for variant in variants:
-        if variant and name == variant:
-            score += 120
-        elif variant and variant in name:
-            score += 80
-        elif variant and name and name in variant:
-            score += 48
-        if variant and variant in corpus:
-            score += 36
-
-    for term in terms:
-        if not term:
-            continue
-        if term in name:
-            score += max(8, len(term) * 5)
-        elif term in corpus:
-            score += max(3, len(term) * 2)
-
-    best_name_ratio = max((SequenceMatcher(None, variant, name).ratio() for variant in variants if variant and name), default=0)
-    if best_name_ratio >= 0.35:
-        score += int(best_name_ratio * 30)
-
-    query_grams = set().union(*(ngrams_text(variant) for variant in variants))
-    corpus_grams = ngrams_text(corpus)
-    if query_grams and corpus_grams:
-        overlap = len(query_grams & corpus_grams) / len(query_grams)
-        if overlap >= 0.15:
-            score += int(overlap * 24)
-
-    return score
-
-
-def build_top_matches(query: str, ranked: list[dict[str, Any]], fault_app: Any | None) -> list[dict[str, Any]]:
-    if fault_app is not None:
-        return fault_app.build_top_matches(query, ranked)
-
-    matches = []
-    for index, item in enumerate(ranked[:TOP_COUNT], start=1):
-        score = int(item.get('score') or 0)
-        matches.append({
-            'rank': index,
-            'id': str(item.get('id') or ''),
-            'name': str(item.get('name') or item.get('label') or item.get('id') or ''),
-            'level': str(item.get('level') or ''),
-            'owner': str(item.get('owner') or ''),
-            'score': score,
-            'confidence': max(1, min(100, score)),
-            'matchedKeywords': matched_terms_standalone(query, item),
-        })
-    return matches
-
-
-def normalize_text(text: str) -> str:
-    value = str(text or '').lower().strip()
-    replacements = {
-        '渗漏': '泄漏',
-        '外漏': '泄漏',
-        '漏液': '泄漏',
-        '漏油': '泄漏',
-        '无法打开': '打不开',
-        '不能打开': '打不开',
-        '开不了': '打不开',
-        '开启失败': '打不开',
-        '卡死': '卡滞',
-        '阀门': '阀',
-    }
-    for source, target in sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True):
-        value = value.replace(source, target)
-    return value
-
-
-def query_variants_standalone(query: str) -> list[str]:
-    raw = str(query or '').strip().lower()
-    normalized = normalize_text(raw)
-    variants = {raw, normalized}
-    return sorted((item for item in variants if item), key=len, reverse=True)
-
-
-def expanded_query_terms_standalone(variants: list[str]) -> set[str]:
-    terms = set(variants)
-    synonym_groups = [
-        ('泄漏', '外漏', '渗漏', '漏液', '漏油'),
-        ('软管', '摇摆软管'),
-        ('动力下降', '推力下降', '压力下降', '比冲过小', '无推力'),
-        ('打不开', '无法打开', '不能打开', '开不了', '开启失败', '卡滞'),
-        ('阀', '阀门', '电磁阀', '单向阀'),
-        ('发动机', '引擎'),
-    ]
-    for variant in variants:
-        for group in synonym_groups:
-            if any(term in variant for term in group):
-                terms.update(normalize_text(term) for term in group)
-        terms.update(ngrams_text(variant))
-    return {term for term in terms if term}
-
-
-def node_corpus_standalone(node: dict[str, Any]) -> str:
-    fields = ('name', 'owner', 'rawText', 'key', 'level', 'label', 'type', 'description', 'status')
-    return normalize_text(' '.join(str(node.get(field, '')) for field in fields))
-
-
-def ngrams_text(text: str) -> set[str]:
-    value = normalize_text(text)
-    grams = set()
-    for size in (2, 3, 4):
-        for index in range(len(value) - size + 1):
-            gram = value[index:index + size]
-            if gram.strip():
-                grams.add(gram)
-    return grams
-
-
-def matched_terms_standalone(query: str, node: dict[str, Any]) -> list[str]:
-    variants = query_variants_standalone(query)
-    terms = expanded_query_terms_standalone(variants)
-    corpus = node_corpus_standalone(node)
-    matched = [term for term in sorted(terms, key=len, reverse=True) if term in corpus]
-    return matched[:6]
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def format_match(match: dict[str, Any], detail: bool) -> str:
-    name = str(match.get('name') or match.get('label') or match.get('id') or '').strip()
+    name = str(match.get('name') or match.get('id') or '').strip()
     if not detail:
         return name
 
     extras = []
-    for key, label in (('level', '层级'), ('owner', '所属')):
-        value = str(match.get(key) or '').strip()
-        if value:
-            extras.append(f'{label}:{value}')
-    score = match.get('score')
-    if score not in (None, ''):
-        extras.append(f'分数:{score}')
+    method = match.get('ranking', {}).get('method')
+    if method:
+        method_name = {'exact-name': '名称精确匹配', 'fault-chain': '故障链匹配'}.get(method, method)
+        extras.append(f'匹配方式:{method_name}')
+    for key, label in (
+        ('id', '节点ID'),
+        ('level', '层级'),
+        ('owner', '所属'),
+        ('score', '分数'),
+        ('confidence', '置信度'),
+    ):
+        value = match.get(key)
+        if value not in (None, ''):
+            suffix = '%' if key == 'confidence' else ''
+            extras.append(f'{label}:{value}{suffix}')
+
+    keywords = match.get('matchedKeywords')
+    if isinstance(keywords, list) and keywords:
+        extras.append('关键词:' + '、'.join(str(item) for item in keywords[:6]))
+
     return f'{name}（{"；".join(extras)}）' if extras else name
 
 
 def write_xlsx(rows: list[list[str]], output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    worksheet_xml = build_worksheet_xml(rows)
-    workbook_xml = build_workbook_xml()
-    styles_xml = build_styles_xml()
     now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
     files = {
@@ -717,10 +362,10 @@ def write_xlsx(rows: list[list[str]], output_path: Path) -> None:
         '_rels/.rels': build_root_rels_xml(),
         'docProps/app.xml': build_app_props_xml(),
         'docProps/core.xml': build_core_props_xml(now),
-        'xl/workbook.xml': workbook_xml,
+        'xl/workbook.xml': build_workbook_xml(),
         'xl/_rels/workbook.xml.rels': build_workbook_rels_xml(),
-        'xl/styles.xml': styles_xml,
-        'xl/worksheets/sheet1.xml': worksheet_xml,
+        'xl/styles.xml': build_styles_xml(),
+        'xl/worksheets/sheet1.xml': build_worksheet_xml(rows),
     }
 
     with zipfile.ZipFile(output_path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
@@ -889,44 +534,44 @@ def build_core_props_xml(timestamp: str) -> str:
 
 def main() -> int:
     args = parse_args()
-    output_path = Path(args.output) if args.output else default_output_path(args.input)
-    use_fault_chain = not args.all_nodes
+    try:
+        api_url = normalize_api_url(args.api_url)
+        if args.list_graphs:
+            list_graphs(api_url, args.api_timeout)
+            return 0
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f'接口错误：{exc}', file=sys.stderr)
+        return 1
 
     try:
-        queries = read_queries(args.input)
+        if args.device or args.symptom:
+            mode = 'device' if args.device else 'symptom'
+            queries = [text.strip() for text in (args.device or args.symptom) if text.strip()]
+        else:
+            if not args.input.strip():
+                raise ValueError('请填写 INPUT_FILE 或传入文件路径，也可以用 --device 或 --symptom 直接查询。')
+            mode, queries = read_query_source(args.input, args.sheet, args.mode)
+        output_path = Path(args.output) if args.output else default_output_path(args.input, mode)
+        if args.input and args.input != '-' and output_path.exists() and output_path.samefile(args.input):
+            raise ValueError('输出路径与输入文件相同，请指定其他输出文件。')
     except Exception as exc:
-        print(f'读取输入失败：{exc}', file=sys.stderr)
+        print(f'输入处理失败：{exc}', file=sys.stderr)
         return 1
+
     if not queries:
-        print('输入文件中没有可查询的内容。', file=sys.stderr)
+        print(f'{INPUT_LABELS[mode]}中没有可测试的非空内容。', file=sys.stderr)
         return 1
-
-    rows: list[list[str]] | None = None
-    api_url = normalize_api_url(args.api_url)
-    if use_fault_chain and api_url:
-        try:
-            print(f'使用后端故障链接口：{api_url}', flush=True)
-            rows = build_result_rows_from_api(queries, api_url, args.api_timeout, args.detail)
-        except Exception as exc:
-            print(f'后端 API 查询不可用，改用本地故障链查询：{exc}', flush=True)
-
-    if rows is None:
-        try:
-            fault_app = load_query_backend(args.use_llm)
-            graph = fetch_graph(fault_app)
-        except Exception as exc:
-            print(f'连接或读取知识库失败：{exc}', file=sys.stderr)
-            return 2
-
-        mode = ('故障链查询（大模型 -> BERT -> 本地规则）' if args.use_llm else '故障链查询（BERT -> 本地规则）') if use_fault_chain else '全知识库节点检索'
-        print(f'已读取 {len(queries)} 条查询；知识库节点 {len(graph["nodes"])} 个，关系 {len(graph["edges"])} 条；模式：{mode}。', flush=True)
-        rows = build_result_rows(queries, graph, fault_app, args.detail, use_fault_chain)
 
     try:
+        database = args.graph_database.strip()
+        print(f'已读取 {len(queries)} 条{INPUT_LABELS[mode]}，使用查询接口：{api_url}', flush=True)
+        if database:
+            print(f'查询图谱数据库：{database}', flush=True)
+        rows = build_result_rows(queries, api_url, args.api_timeout, args.detail, database, input_label=INPUT_LABELS[mode])
         write_xlsx(rows, output_path)
     except Exception as exc:
-        print(f'写出 Excel 失败：{exc}', file=sys.stderr)
-        return 3
+        print(f'批量查询或写出失败：{exc}', file=sys.stderr)
+        return 2
 
     print(f'已生成：{output_path.resolve()}', flush=True)
     return 0

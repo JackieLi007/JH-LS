@@ -77,16 +77,8 @@ type RequestOptions = {
   signal?: AbortSignal
 }
 
-export function getFmeaCurrentFaultModes(options?: RequestOptions) {
-  return requestApi<PlmFaultMode[]>('/api/fmea/current-fault-modes', options)
-}
-
 export function getFmeaInferenceResults(options?: RequestOptions) {
   return requestApi<FmeaInferenceResult[]>('/api/fmea/inference-results', { ...options, method: 'GET' })
-}
-
-export function getFtaCurrentFaultModes(options?: RequestOptions) {
-  return requestApi<PlmFaultMode[]>('/api/fta/current-fault-modes', options)
 }
 
 export function getFtaInferenceResults(options?: RequestOptions) {

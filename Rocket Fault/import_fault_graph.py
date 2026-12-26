@@ -377,8 +377,8 @@ def get_sheet_path(xlsx: zipfile.ZipFile, sheet_name: Optional[str]) -> str:
         selected = sheets[0]
 
     rel_id = selected.attrib["{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"]
-    target = rel_map[rel_id]
-    return f"xl/{target}"
+    target = rel_map[rel_id].lstrip("/")
+    return target if target.startswith("xl/") else f"xl/{target}"
 
 
 class SourceRecord(dict):

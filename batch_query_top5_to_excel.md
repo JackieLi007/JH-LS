@@ -1,0 +1,133 @@
+# 批量查询与 Top5 导出使用说明
+
+[`batch_query_top5_to_excel.py`](./batch_query_top5_to_excel.py) 可以按**设备名称**、**故障现象**或 **TXT 中的文本**逐条查询知识图谱。每条输入在 Excel 中占一行，最多列出 5 个匹配节点。
+
+## 快速开始
+
+在项目根目录 `JH` 打开 PowerShell。先确认 Neo4j 和项目后端正在运行。若只启动后端，可在另一个终端执行 `python -m backend.app` 并保持运行。脚本默认直接请求 `http://127.0.0.1:5001/api/query`，无需打开网页。
+
+先查看可用图谱，再用一条故障描述试跑。两条命令都无需准备输入文件。
+
+```powershell
+python .\batch_query_top5_to_excel.py --list-graphs
+python .\batch_query_top5_to_excel.py --symptom "通电后阀门打不开" -o ".\结果\试查.xlsx"
+```
+
+看到“已生成”后，打开终端显示的文件路径。批量测试时，从下面三条命令中选一条，将示例路径换成自己的文件路径。
+
+```powershell
+# 读取表格的“设备名称”列
+python .\batch_query_top5_to_excel.py ".\清单.xlsx" --mode device
+
+# 读取同一张表的“故障现象”列
+python .\batch_query_top5_to_excel.py ".\清单.xlsx" --mode symptom
+
+# 读取 TXT，每行一条查询
+python .\batch_query_top5_to_excel.py --txt ".\查询.txt"
+```
+
+## 准备输入
+
+### 方式一和方式二 · 从表格选择一列
+
+支持 `.xlsx` 和逗号分隔的 `.csv`。表中只需有本次要查询的列。假设 `清单.xlsx` 的内容如下。
+
+| 序号 | 设备名称 | 故障现象 |
+| --- | --- | --- |
+| 1 | 电磁阀 | 通电后阀门打不开 |
+| 2 | 1号泵 | 出口压力持续下降 |
+| 3 | 电磁阀 | |
+
+| 选择方式 | 本例实际发出的查询 | 默认输出 |
+| --- | --- | --- |
+| `--mode device` 或 `--mode 设备名称` | 电磁阀 → 1号泵 → 电磁阀 | `清单_top5.xlsx` |
+| `--mode symptom` 或 `--mode 故障现象` | 通电后阀门打不开 → 出口压力持续下降 | `清单_故障现象_top5.xlsx` |
+
+**一次只查一列。** 想对比两种结果，分别运行上面的两条表格命令。设备名和故障现象不会自动拼接。默认 `auto` 模式会自动识别表头，同一行有两列时优先选择“设备名称”。
+
+- 脚本从上往下查找表头，忽略表头中的空格和换行。所选列名在表头行中应当唯一。
+- 默认读取第一张工作表。若数据在其他工作表，用 `--sheet` 指定工作表名称。
+- 按原顺序查询，去掉每项首尾空白，跳过空值，保留重复项。空单元格不会用上一行内容补齐。
+
+```powershell
+python .\batch_query_top5_to_excel.py ".\清单.xlsx" --sheet "故障记录" --mode symptom
+python .\batch_query_top5_to_excel.py ".\清单.csv" --mode device -o ".\结果\设备查询.xlsx"
+```
+
+### 方式三 · 从 TXT 逐行读取
+
+`查询.txt` 可以混写设备名和故障描述。每个非空行都会发起一次查询，第一行也会参与查询，请勿添加表头、序号或注释。
+
+```text
+电磁阀
+通电后阀门打不开
+1号泵
+出口压力持续下降
+```
+
+默认设置下，直接传入 `.txt` 路径也可以。示例会在输入文件旁生成 `查询_top5.xlsx`。
+
+```powershell
+python .\batch_query_top5_to_excel.py ".\查询.txt"
+```
+
+TXT 和 CSV 支持 UTF-8、带 BOM 的 UTF-16 以及 GB18030。也可以将文件路径替换为 `-`，从标准输入逐行读取文本。
+
+### 不准备文件时直接查询
+
+用 `--device` 或 `--symptom` 传入内容。同一种参数可重复使用，脚本会按出现顺序查询。
+
+```powershell
+python .\batch_query_top5_to_excel.py --device "电磁阀" --device "1号泵"
+python .\batch_query_top5_to_excel.py --symptom "出口压力持续下降" --detail
+```
+
+`--device`、`--symptom`、`--txt` 和 `--mode` 每次只能选一种。前三种参数已经指定了输入，不能再附加位置参数中的文件路径或 `--sheet`。
+
+## 固定配置与常用参数
+
+经常使用同一份清单时，可以在脚本顶部填写默认值。当前文件路径保留为空，使用命令行传参时无需修改源码。
+
+```python
+INPUT_FILE = r''
+INPUT_MODE = 'auto'
+GRAPH_DATABASE = ''
+```
+
+例如，将 `INPUT_FILE` 改为 `r'D:\测试数据\清单.xlsx'`，将 `INPUT_MODE` 改为 `'symptom'`，随后直接执行 `python .\batch_query_top5_to_excel.py` 即可。命令行传入的文件、模式和图谱优先于对应配置。
+
+| 参数 | 用途 |
+| --- | --- |
+| `--mode` | 可选 `auto`、`device`、`symptom`、`txt`，默认取 `INPUT_MODE` |
+| `--list-graphs` | 列出已登记的数据库名、图谱名称和可用状态，然后退出 |
+| `--graph` 或 `--database` | 填上一步列出的**数据库名**。省略时取 `GRAPH_DATABASE`，留空使用后端默认图谱 |
+| `--detail` | 在候选单元格中追加接口返回的匹配方式、节点 ID、层级、所属对象、分数、置信度和关键词，便于区分同名节点 |
+| `-o` 或 `--output` | 指定输出的 `.xlsx` 路径。脚本会自动创建缺少的父目录 |
+| `--api-url` | 指定后端根地址或完整的查询地址。传入根地址时会自动补上 `/api/query` |
+| `--api-timeout` | 每条查询的超时秒数，默认 60 秒 |
+| `-h` 或 `--help` | 查看命令行帮助和示例 |
+
+如果 `--list-graphs` 列出的目标数据库名为 `neo4j`，可以这样导出带匹配详情的结果。
+
+```powershell
+python .\batch_query_top5_to_excel.py ".\清单.xlsx" --mode symptom --graph neo4j --detail --api-timeout 120 -o ".\结果\故障现象明细.xlsx"
+```
+
+## 查看结果
+
+打开输出文件的 `Top5` 工作表。第一列是“设备名称”“故障现象”或“输入内容”，后面五列为 `top1` 至 `top5`。候选顺序与后端一致，不足五项时其余单元格留空。终端显示“未匹配”时，脚本保留该行并继续下一条。
+
+文件输入默认导出到输入文件所在目录。直接传入设备名或故障描述时，默认在当前工作目录生成 `设备名称_top5.xlsx` 或 `故障现象_top5.xlsx`。使用标准输入时，默认在脚本所在目录生成 `query_top5_results.xlsx`。
+
+> **重复运行会覆盖同名结果文件。** 若要保留不同图谱、工作表或批次的结果，请用 `-o` 分别命名。输出路径不能与输入文件相同。
+
+## 常见问题
+
+| 现象 | 处理方法 |
+| --- | --- |
+| 提示填写 `INPUT_FILE` | 在命令中传入文件路径，或用 `--device`、`--symptom` 直接查询 |
+| 未找到指定列或列名重复 | 核对 `--sheet`、`--mode` 和表头。使用“设备名称”或“故障现象”，并确保所选列名只出现一次 |
+| 读取 Excel 时找不到 `import_fault_graph.py` | 保留项目中的 `Rocket Fault/import_fault_graph.py`，脚本复用其中的 Excel 解析器 |
+| 无法连接后端或图谱不可用 | 用 `--list-graphs` 检查连接。连接失败时核对后端地址和端口，图谱不可用时检查 Neo4j 服务及后端连接配置 |
+| 中途报错，未生成新文件 | 脚本在全部查询完成后统一写入。连接超时、图谱选择错误等会中止本批次，排除问题后重新运行 |
+| 写出时提示权限不足 | 关闭已打开的同名 Excel 文件，或用 `-o` 指定可写的新路径 |
