@@ -31,6 +31,7 @@ from backend.kg_pipeline_service import (
     save_kg_version_as_new_graph,
 )
 from backend.graph_registry import request_graph_database
+from table_audit.metrics import evaluate_upload
 from backend.ontology_table_service import (
     confirmed_operation,
     extract_table,
@@ -169,8 +170,18 @@ def register_fknow_routes(app: Flask) -> None:
                     return jsonify(json.loads(result_path.read_text(encoding='utf-8')))
                 report_stage('table')
                 result = extract_table(snapshot, content, mappings, relations)
+                # 对原始抽取输出评分，不把历史图谱和后续知识连接算入本次结果。
+                try:
+                    metrics, reference = evaluate_upload(snapshot, content, mappings, relations, result)
+                except Exception:
+                    log.exception('import.table_evaluation_failed')
+                    metrics = {'status': 'unavailable', 'precision': None}
+                    reference = None
                 result['linkKnowledge'] = link_knowledge
-                result['kgBuild'] = build_kg_from_extraction_result_safe(result, link_knowledge=link_knowledge)
+                result['kgBuild'] = build_kg_from_extraction_result_safe(
+                    result, link_knowledge=link_knowledge, table_reference=reference,
+                    graph_database=snapshot['graphDatabase'])
+                result['extractionMetrics'] = metrics
                 if result['kgBuild'].get('status') in {'ok', 'skipped'}:
                     result['tripleJsonPath'] = str(result_path.relative_to(result_path.parents[2])).replace('\\', '/')
                     save_result(result_path, result)

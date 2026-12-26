@@ -160,6 +160,8 @@ def _score(header, name):
     left, right = _normal(header), _normal(name)
     if left == right:
         return 1.0, '精确匹配'
+    if {left, right} == {'高一层次影响', '高一层级影响'}:
+        return .99, '模糊匹配'
     aliases = {'系统树节点': '单机', '功能': '单机功能', '故障模式名称': '单机级故障模式',
                '故障原因': '组件级故障模式', '高一层级影响': '系统级故障模式',
                '高一层次影响': '系统级故障模式', '最终影响': '总体级故障模式',

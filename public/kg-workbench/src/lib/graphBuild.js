@@ -20,6 +20,7 @@ const stages = {
   indexStructure: '正在更新检索索引，计算图谱结构',
   saveIndex: '正在保存检索索引',
   version: '正在保存图谱版本',
+  sampleRecall: '入库完成，正在抽取原表 30% 的数据并查询 Neo4j',
   refresh: '正在刷新图谱信息',
 };
 
@@ -34,7 +35,7 @@ const ranges = {
   prepare: [12, 14], wait: [14, 15], ingest: [15, 21], ingestEdges: [21, 26], read: [26, 30],
   link: [30, 31], linkText: [31, 57], linkStructure: [57, 60], linkMatch: [60, 68],
   writeLinks: [68, 70], index: [70, 92], indexStructure: [92, 95], saveIndex: [95, 97],
-  version: [97, 98], receipt: [98, 98], refresh: [99, 99],
+  version: [97, 98], sampleRecall: [98, 99], receipt: [98, 98], refresh: [99, 99],
 };
 
 export function importProgress(stage, event = {}, file = {}) {

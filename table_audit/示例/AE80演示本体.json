@@ -1,0 +1,23 @@
+{
+  "id": "7b71e84c-307c-4a01-93fa-bb421cab844a",
+  "name": "AE80 演示本体（仅供测试）",
+  "versions": [{
+    "number": 1,
+    "nodeTypes": [
+      {"id":"unit","name":"单机","attributes":[
+        {"name":"功能","type":"文本"},{"name":"故障原因","type":"文本"},
+        {"name":"是否单点","type":"文本"},{"name":"严酷度等级","type":"文本"},
+        {"name":"发生概率等级","type":"文本"},{"name":"任务阶段","type":"文本"},
+        {"name":"设计措施","type":"文本"}
+      ]},
+      {"id":"mode","name":"单机级故障模式"},
+      {"id":"higher","name":"高一层级影响"},
+      {"id":"final","name":"最终影响"}
+    ],
+    "relationTypes": [
+      {"id":"has","name":"存在故障","sourceType":"unit","targetType":"mode"},
+      {"id":"cause","name":"导致","sourceType":"mode","targetType":"higher"},
+      {"id":"result","name":"导致","sourceType":"higher","targetType":"final"}
+    ]
+  }]
+}

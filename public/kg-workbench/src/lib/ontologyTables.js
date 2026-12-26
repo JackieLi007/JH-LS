@@ -1,4 +1,4 @@
-import { buildStatusText, completedProgress, progressMarkup } from './graphBuild.js?v=20261219-progress';
+import { buildStatusText, completedProgress, progressMarkup } from './graphBuild.js?v=table-recall-1';
 
 const escape = (value = '') => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
@@ -69,6 +69,92 @@ export function confirmationPayload(preview) {
 const options = (items, selected, empty = '请选择') => `<option value="">${escape(empty)}</option>`
   + items.map((item) => `<option value="${escape(item.id)}" ${item.id === selected ? 'selected' : ''}>${escape(item.label)}</option>`).join('');
 
+const percent = (hits, total) => total ? (hits / total * 100).toFixed(2) + '%' : '未计算';
+
+function recallMarkup(results, previews) {
+  const samples = results.map(r => r?.kgBuild?.sampleMetrics);
+  const valid = samples.filter(s => s?.status === 'ok' && s.expected > 0);
+  const total = field => valid.reduce((n, s) => n + s[field], 0);
+  const matched = total('matched');
+  const expected = total('expected');
+  const partial = valid.length !== results.length;
+  const details = samples.map((s, i) => {
+    const r = results[i];
+    let note;
+    if (!r) note = '尚无抽取结果';
+    else if (r.kgBuild?.status !== 'ok') note = '未成功入库，未核验';
+    else if (s?.status === 'empty') note = '样本没有预期三元组，未计算';
+    else if (s?.status === 'unavailable') note = '已入库，Neo4j 抽样核验失败';
+    else if (s?.status === 'ok') note = `召回率 ${percent(s.matched, s.expected)}，命中 ${s.matched} / ${s.expected} 条`;
+    else note = '本次没有可用的抽样结果';
+    const rows = s?.rowNumbers || [];
+    return `<p><b>${escape(previews[i].fileName)}</b> · ${escape(note)}</p>
+      ${rows.length ? `<small>原表行号　${escape(rows.join('、'))}</small>` : ''}
+      ${s?.sourceMismatches ? `<p class="table-accuracy__warning">命中项中有 ${Number(s.sourceMismatches)} 条的来源行号不完整。</p>` : ''}
+      ${s?.missingExamples?.length ? `<ul>${s.missingExamples.map(t =>
+        `<li>未命中 · 第 ${escape(t.rows.join('、'))} 行　${escape(t.subject)} → ${escape(t.predicate)} → ${escape(t.object)}</li>`
+      ).join('')}</ul>` : ''}`;
+  }).join('');
+  return `<div class="table-accuracy__sample">
+    <div class="table-accuracy__summary">
+      <div><span>${partial && expected ? '已核验文件的入库召回率' : '入库抽样召回率'}</span>
+        <strong>${percent(matched, expected)}</strong></div>
+      ${expected ? `<div class="table-accuracy__counts">
+        <span>抽样 <b>${valid.reduce((n,s) => n + s.rowNumbers.length, 0)}</b> 行</span>
+        <span>样本预期 <b>${expected}</b></span><span>库中命中 <b>${matched}</b></span>
+        <span>未命中 <b>${expected - matched}</b></span>
+      </div>` : ''}
+    </div>
+    <small>入库后逐文件随机抽取 30% 的原始数据行，向上取整。召回率 = Neo4j 中命中的样本三元组数 ÷ 样本预期去重三元组数。</small>
+    <details ${partial || expected !== matched || total('sourceMismatches') ? 'open' : ''}>
+      <summary>抽样明细（已计算 ${valid.length} / ${results.length} 个文件，每份最多展示 10 条未命中项）</summary>
+      ${details}
+    </details>
+  </div>`;
+}
+
+// 每个文件独立去重，再按实际三元组数加权。进度与写入成功率不参与评分。
+export function accuracyMarkup(previews) {
+  const results = previews.map(p => p.settingsDirty ? null : p.extractionResult);
+  if (!results.some(Boolean)) return '';
+  const evaluated = results.map(r => r?.extractionMetrics).filter(m =>
+    ['ok', 'review'].includes(m?.status) && Number.isInteger(m.actual));
+  const sum = field => evaluated.reduce((n, item) => n + item[field], 0);
+  const actual = sum('actual');
+  const matched = sum('matched');
+  const unresolved = evaluated.reduce((n, item) => n + (item.reviewRows || 0), 0);
+  const description = result => {
+    const m = result?.extractionMetrics;
+    if (!result) return '尚无抽取结果';
+    if (m?.status === 'no_relations') return '未启用关系，仅抽取节点';
+    if (!m || m.status === 'unavailable') return '未能核对原表，准确率不可用';
+    if (!m.actual) return '没有抽取到三元组';
+    return `${percent(m.matched, m.actual)}（命中 ${m.matched} / 抽取 ${m.actual}）${m.reviewRows ? '，有待复核行' : ''}`;
+  };
+  const partial = evaluated.length < previews.length;
+  const selected = results.filter(Boolean).reduce((n, r) => n + (r.relationMappings?.length || 0), 0);
+  const available = results.filter(Boolean).reduce((n, r) => n + (r.ontology?.relationTypes?.length || 0), 0);
+  return `<section class="table-accuracy" role="status" aria-label="本次表格抽取准确率">
+    <div class="table-accuracy__summary">
+      <div><span>${partial && actual ? '已核对文件抽取准确率' : '本次抽取准确率'}</span>
+        <strong>${percent(matched, actual)}</strong></div>
+      ${evaluated.length ? `<div class="table-accuracy__counts">
+        <span>预期 <b>${sum('expected')}</b></span><span>抽取 <b>${actual}</b></span>
+        <span>命中 <b>${matched}</b></span><span>遗漏 <b>${sum('missing')}</b></span>
+        <span>多余 <b>${sum('extra')}</b></span>
+      </div>` : ''}
+    </div>
+    ${available ? `<p class="${selected < available ? 'table-accuracy__warning' : ''}">已启用 ${selected} / ${available} 项本体关系${previews.length > 1 ? '（逐文件累计）' : ''}。${selected < available ? '未启用的关系不参与评分，请检查是否漏选。' : ''}</p>` : ''}
+    ${previews.length === 1 && (!actual || partial) ? `<p>${escape(description(results[0]))}</p>` : ''}
+    ${previews.length > 1 ? `<details ${partial ? 'open' : ''}><summary>分文件结果（已核对 ${evaluated.length} / ${previews.length}）</summary>
+      ${previews.map((p,i) => `<p>${escape(p.fileName)} · ${escape(description(results[i]))}</p>`).join('')}
+    </details>` : ''}
+    ${unresolved ? `<p class="table-accuracy__warning">有 ${unresolved} 行的拆分或配对需人工复核，规则评分仅供参考。</p>` : ''}
+    <small>按原表和确认的本体映射核对。准确率 = 命中数 ÷ 实际抽取数，按文件去重后汇总。仅计算本次抽取的三元组，不含属性和后续“相似”关系。</small>
+    ${recallMarkup(results, previews)}
+  </section>`;
+}
+
 export function mappingMarkup(previews, { disabled = false, completed = false, linkKnowledge = true, progress = null } = {}) {
   if (!previews.length) return '';
   const step = progress?.step;
@@ -118,6 +204,7 @@ export function mappingMarkup(previews, { disabled = false, completed = false, l
       </article>`;
     }).join('')}
     ${progressMarkup(progress || (completed && completedProgress(previews.map(p => p.extractionResult))), escape)}
+    ${disabled || progress ? '' : accuracyMarkup(previews)}
     <div class="toolbar-actions"><button class="primary-btn" id="table-confirm-extract" ${disabled || completed || previews.some((item) => item.settingsDirty) ? 'disabled' : ''}>${disabled ? '正在处理…' : completed ? '本次抽取已完成' : '确认并抽取入库'}</button>
     ${completed || step ? '' : `<span>${linkKnowledge ? '确认后入图并自动建立“相似”关系。' : '确认后仅将抽取结果入图，跳过知识连接。'}</span>`}</div>
   </section>`;

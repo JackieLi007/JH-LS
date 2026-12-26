@@ -14,3 +14,28 @@
 .ontology-error { color: #a12432; background: #fff0f1; padding: 12px; border-radius: 6px; overflow-wrap: anywhere; }
 .ontology-mapping > .toolbar-actions { margin-top: 24px; flex-wrap: wrap; }
 .ontology-file fieldset:disabled { opacity: .75; }
+.table-accuracy {
+  margin-top: 16px;
+  padding: 18px 20px;
+  color: #183753;
+  background: #f2f7fd;
+  border: 1px solid #cbdff4;
+  border-radius: 10px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.table-accuracy__summary, .table-accuracy__counts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 28px;
+}
+.table-accuracy__summary strong { display: block; margin-top: 3px; color: #135da5; font-size: 28px; }
+.table-accuracy__counts b { margin-left: 4px; font-size: 18px; }
+.table-accuracy small, .table-accuracy details, .table-accuracy p { display: block; margin: 10px 0 0; line-height: 1.6; }
+.table-accuracy small { color: #475f78; }
+.table-accuracy summary { cursor: pointer; color: #135da5; }
+.table-accuracy .table-accuracy__warning { color: #92400e; }
+.table-accuracy__sample { margin-top: 16px; padding-top: 16px; border-top: 1px solid #cbdff4; }
+.table-accuracy__sample strong { color: #12665d; }
+.table-accuracy__sample ul { line-height: 1.65; margin: 8px 0; padding-left: 22px; }

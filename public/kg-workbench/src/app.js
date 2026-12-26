@@ -1,8 +1,8 @@
 ﻿import { requestJson } from './api/client.js?v=20261219-progress';
 import { sourceMeta } from './config/sourceMeta.js';
 import { state } from './state/store.js';
-import { buildStatusText, completedProgress, graphBuildError, importProgress, progressMarkup } from './lib/graphBuild.js?v=20261219-progress';
-import { mappingMarkup, refreshBindings, confirmationPayload } from './lib/ontologyTables.js?v=20261219-progress';
+import { buildStatusText, completedProgress, graphBuildError, importProgress, progressMarkup } from './lib/graphBuild.js?v=table-recall-1';
+import { mappingMarkup, refreshBindings, confirmationPayload } from './lib/ontologyTables.js?v=table-recall-1';
 import { bindVersionComparison } from './lib/versionCompare.js';
 
 const T = {
@@ -500,6 +500,10 @@ export function createApp(root, options = {}) {
               <div class="upload-visual"><div class="upload-icon upload-icon--stage">+</div><div><strong>按本体抽取表格</strong><p class="upload-helper">选择本体并上传 .xlsx / .csv，先识别表头，确认映射后抽取并自动入库。</p></div></div>
               <div class="upload-extra">
                 <label class="ontology-picker"><span class="field-label">使用本体</span><select id="table-ontology-select" ${state.loading || state.ontologiesLoading ? 'disabled' : ''}><option value="">${state.ontologiesLoading ? '正在读取本体…' : '请选择已保存的本体'}</option>${state.ontologies.map((item) => `<option value="${escapeHtml(item.id)}" ${item.id === state.ontologyId ? 'selected' : ''}>${escapeHtml(item.name)} · V${item.latestVersion}</option>`).join('')}</select></label>
+                <details class="upload-helper"><summary>表格格式、准确率和召回率说明</summary>
+                  <p>支持 XLSX 和 CSV，每个文件选择一个工作表。表头可占 1 至 10 行，列顺序不限。数据区每行一条记录，合并数据单元格请先展开并填齐。</p>
+                  <p>确认至少一条关系的起点和终点后才能核算准确率。复合列可写成“连接器A：短路；连接器B：开路”，并选择拆分对象。抽取后按本体规则核对准确率。入库成功后，系统自动随机抽取原表 30% 的数据行，查询所选 Neo4j 图谱并显示召回率。</p>
+                </details>
                 <div class="toolbar-actions extract-stage__actions">
                   <button class="secondary-btn" id="table-refresh-ontologies" ${state.loading || state.ontologiesLoading ? 'disabled' : ''}>刷新本体列表</button>
                   <button class="secondary-btn" id="extract-trigger-batch-btn" ${state.loading ? 'disabled' : ''}>批量上传表格</button>
@@ -818,6 +822,7 @@ export function createApp(root, options = {}) {
       state.loading = false;
       render();
     }
+    root.querySelector('.table-accuracy')?.scrollIntoView?.({ block: 'nearest' });
     if (errors.length) showImportError('表格导入遇到问题\n\n' + errors.join('\n\n'), headers);
   };
 

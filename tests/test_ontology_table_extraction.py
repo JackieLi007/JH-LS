@@ -74,12 +74,17 @@ class OntologyTableTest(unittest.TestCase):
         preview = self.preview('故障模式,未知列\n短路,值\n'.encode())
         self.assertEqual([column['targetKey'] for column in preview['headers']], ['', ''])
         self.assertEqual(service._score('组件故障模式', '系统级故障模式')[0], 0)
+        self.assertEqual(service._score('高一层次影响', '高一层级影响')[0], .99)
 
     def test_confirm_preserves_direction_attributes_and_failure_owner_scopes(self):
         response = self.confirm(self.preview())
         self.assertEqual(response.status_code, 200, response.json)
         result = response.json
         self.assertEqual(result['counts'], {'entities': 4, 'relations': 1, 'triples': 2})
+        self.assertEqual(result['extractionMetrics'], {
+            'status': 'ok', 'precision': 1, 'recall': 1, 'expected': 2, 'actual': 2, 'matched': 2,
+            'missing': 0, 'extra': 0, 'reviewRows': 0,
+        })
         failures = [item for item in result['entities'] if item['type'] == '组件级故障模式']
         self.assertEqual(len({item['id'] for item in failures}), 2)
         self.assertEqual(len({item['scope'] for item in failures}), 2)
@@ -90,6 +95,36 @@ class OntologyTableTest(unittest.TestCase):
         self.assertFalse(parse_triple_payload(payload).warnings)
         self.assertEqual(result['relations'][0]['subject_type'], '零部组件')
         self.assertEqual(result['relations'][0]['object_type'], '组件级故障模式')
+
+    def test_accuracy_compares_direction_even_when_totals_match(self):
+        def flip(*args):
+            data = service.extract_table(*args)
+            t = data['triples'][0]
+            t['subject_id'], t['object_id'] = t['object_id'], t['subject_id']
+            return data
+
+        with patch.object(fknow_routes, 'extract_table', side_effect=flip):
+            result = self.confirm(self.preview()).json
+        m = result['extractionMetrics']
+        self.assertEqual((m['actual'], m['expected'], m['matched']), (2, 2, 1))
+        self.assertEqual((m['missing'], m['extra'], m['precision']), (1, 1, 0.5))
+
+    def test_accuracy_deduplicates_and_skips_node_only(self):
+        content = self.content + '短路,连接器A,24.5\n'.encode()
+        m = self.confirm(self.preview(content), content=content).json['extractionMetrics']
+        self.assertEqual((m['actual'], m['expected'], m['matched']), (2, 2, 2))
+        m = self.confirm(self.preview(), relations=[]).json['extractionMetrics']
+        self.assertIsNone(m['precision'])
+        self.assertEqual(m['status'], 'no_relations')
+
+    def test_accuracy_failure_never_blocks_ingestion(self):
+        with patch.object(fknow_routes, 'evaluate_upload', side_effect=ValueError('unavailable')), \
+             patch.object(fknow_routes.log, 'exception'):
+            result = self.confirm(self.preview()).json
+        self.assertEqual(result['kgBuild']['status'], 'ok')
+        self.assertIsNone(result['extractionMetrics']['precision'])
+        self.assertEqual(result['extractionMetrics']['status'], 'unavailable')
+        self.build.assert_called_once()
 
     def test_confirmation_flag_is_required(self):
         self.assertEqual(self.confirm(self.preview(), confirmed='false').status_code, 400)
@@ -113,7 +148,13 @@ class OntologyTableTest(unittest.TestCase):
 
     def test_duplicate_confirmation_does_not_build_twice(self):
         preview = self.preview()
+        sample = {'status': 'ok', 'rowNumbers': [2], 'expected': 1, 'matched': 1, 'recall': 1.0}
+        self.build.return_value['sampleMetrics'] = sample
         first, second = self.confirm(preview), self.confirm(preview)
+        rows, refs = self.build.call_args.kwargs['table_reference']
+        self.assertEqual(rows, (2, 3))
+        self.assertEqual(len(refs), 2)
+        self.assertEqual(second.json['kgBuild']['sampleMetrics'], sample)
         self.assertEqual(first.json, second.json)
         self.build.assert_called_once()
 
@@ -163,6 +204,7 @@ class OntologyTableTest(unittest.TestCase):
         content = '组件故障模式,零部组件,额定电压,未知列\n,连接器A,不是数字,文本\n'.encode()
         result = self.confirm(self.preview(content), content=content).json
         self.assertEqual(result['counts'], {'entities': 1, 'relations': 0, 'triples': 0})
+        self.assertIsNone(result['extractionMetrics']['precision'])
         self.assertEqual(len(result['rowReport']['rows'][0]['omissions']), 2)
 
     def test_compound_cells_pair_owners_without_cartesian_product(self):
@@ -172,6 +214,7 @@ class OntologyTableTest(unittest.TestCase):
         result = self.confirm(preview, content=content, relations=[
             {'relationId': 'has-fault', 'sourceColumnId': 'c0:owner', 'targetColumnId': 'c0'}]).json
         self.assertEqual(result['counts']['triples'], 2)
+        self.assertEqual(result['extractionMetrics']['matched'], 2)
         self.assertEqual({(row['subject'], row['object']) for row in result['tripleRows']},
                          {('连接器A', '短路'), ('连接器B', '开路')})
 
@@ -181,6 +224,7 @@ class OntologyTableTest(unittest.TestCase):
         result = self.confirm(preview, content=content, relations=[
             {'relationId': 'has-fault', 'sourceColumnId': 'c0:owner', 'targetColumnId': 'c0'}]).json
         self.assertEqual(result['counts']['triples'], 0)
+        self.assertEqual(result['extractionMetrics']['reviewRows'], 1)
         self.assertEqual(result['rowReport']['issueRows'], 1)
 
     def test_natural_failure_preview_uses_the_same_parser_as_extraction(self):

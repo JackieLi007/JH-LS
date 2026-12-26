@@ -1,0 +1,9 @@
+{
+  "id":"05255dd6-ef86-4511-803b-a421b551f1a3",
+  "name":"合成测试专用",
+  "versions":[{
+    "number":1,
+    "nodeTypes":[{"id":"part","name":"零部组件"},{"id":"fault","name":"组件级故障模式"}],
+    "relationTypes":[{"id":"has","name":"存在故障","sourceType":"part","targetType":"fault"}]
+  }]
+}

@@ -1,4 +1,4 @@
-import { createApp } from './app.js?v=20261219-progress';
+import { createApp } from './app.js?v=table-recall-1';
 
 const params = new URLSearchParams(window.location.search);
 

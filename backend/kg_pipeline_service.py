@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from kg_tool.progress import report_stage
+from table_audit.recall import verify_sample
 from backend.system_log import log
 from backend.graph_registry import (
     create_registered_graph,
@@ -438,6 +439,7 @@ def build_kg_from_extraction_result(
     record_version: bool = True,
     link_knowledge: bool = True,
     graph_database: str | None = None,
+    table_reference: tuple | None = None,
 ) -> dict[str, Any]:
     report_stage('prepare')
     payload = normalize_extraction_result_to_triple_payload(extraction_result)
@@ -462,10 +464,12 @@ def build_kg_from_extraction_result(
     report_path = target_report_dir / f'{_safe_file_stem(str(payload.get("fileName") or ""))}_{timestamp}.json'
 
     report_stage('wait')
+    sample = None
     with graph_operation_lock(database):
+        config = get_neo4j_config(neo4j_overrides, database=database)
         summary = ingest_triples_link_and_index(
             payload,
-            neo4j_config=get_neo4j_config(neo4j_overrides, database=database),
+            neo4j_config=config,
             artifact_dir=target_artifact_dir,
             report_path=report_path,
             record_version=record_version,
@@ -474,6 +478,14 @@ def build_kg_from_extraction_result(
             link_knowledge=link_knowledge,
         )
         touch_graph(database)
+        if table_reference is not None:
+            # 保持同一图谱的写锁直到读回结束，避免下一批导入改写来源行号。
+            try:
+                report_stage('sampleRecall')
+                sample = verify_sample(config, table_reference, summary['write'], payload)
+            except Exception:
+                log.exception('import.sample_recall_failed')
+                sample = {'status': 'unavailable', 'recall': None}
     write = summary['write']
     linking = summary.get('linking') or {}
     log.info('import.finished', extra={'details': {
@@ -485,6 +497,7 @@ def build_kg_from_extraction_result(
     return {
         'status': 'ok',
         'graphDatabase': database,
+        **({'sampleMetrics': sample} if sample is not None else {}),
         'reportPath': str(report_path.relative_to(PROJECT_ROOT)).replace('\\', '/'),
         'payloadCounts': {
             'entities': len(payload.get('entities', [])),

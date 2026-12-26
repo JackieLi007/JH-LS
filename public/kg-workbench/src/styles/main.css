@@ -1,5 +1,5 @@
 @import url('./base.css');
 @import url('./layout.css?v=20261216-graph-edits');
 @import url('./components.css?v=20261219-progress');
-@import url('./ontologyTables.css');
+@import url('./ontologyTables.css?v=table-recall-1');
 @import url('./versionCompare.css');
