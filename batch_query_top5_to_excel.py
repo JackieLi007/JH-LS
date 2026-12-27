@@ -5,13 +5,15 @@ import codecs
 import csv
 import io
 import json
+import random
 import re
 import runpy
 import sys
 import zipfile
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
@@ -20,25 +22,37 @@ from xml.sax.saxutils import escape
 
 # 在引号内填写 .xlsx、.csv 或 .txt 路径，也可运行时传入。
 INPUT_FILE = r''
-# auto 自动识别，普通清单优先“设备名称”，FMEA 表优先“系统树节点”。
+# auto 自动识别，系统与单机故障表抽样测试，普通清单和 FMEA 表按列查询。
 # device 查设备，symptom 查故障现象或故障模式，txt 每行一条。
 INPUT_MODE = 'auto'
 # 留空使用后端默认图谱。运行 --list-graphs 可查看各图谱的数据库名。
 GRAPH_DATABASE = ''
 TABLE_COLUMNS = {'device': '设备名称', 'symptom': '故障现象'}
 FMEA_COLUMNS = {'device': '系统树节点', 'symptom': '故障模式名称'}
-INPUT_LABELS = {**TABLE_COLUMNS, 'txt': '输入内容'}
+ONTOLOGY_COLUMNS = (
+    '系统', '系统级故障模式', '系统级故障现象',
+    '单机', '单机级故障模式', '单机级故障现象',
+)
+DEFAULT_SAMPLE_SIZE = 200
+INPUT_LABELS = {**TABLE_COLUMNS, 'txt': '输入内容', 'ontology': '抽样查询内容'}
 PROJECT_ROOT = Path(__file__).resolve().parent
 TOP_COUNT = 5
 DEFAULT_API_URL = 'http://127.0.0.1:5001/api/query'
 
 
+class QueryCase(NamedTuple):
+    text: str
+    expected_level: str = ''
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description='从普通清单、FMEA 表或 TXT 逐条调用 /api/query，导出 Top5 到 Excel。',
+        description='从系统与单机故障表抽样或从普通清单、FMEA 表和 TXT 读取查询，逐条调用 /api/query 并导出 Top5 到 Excel。',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             '示例\n'
+            '  %(prog)s 故障表.xlsx --seed 42\n'
+            '  %(prog)s 故障表.xlsx --mode 单机级故障现象 --sample-size 20\n'
             '  %(prog)s 清单.xlsx --mode device\n'
             '  %(prog)s 清单.xlsx --mode symptom\n'
             '  %(prog)s FMEA.xlsx --mode 系统树节点\n'
@@ -56,12 +70,14 @@ def parse_args() -> argparse.Namespace:
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
         '--mode', default=INPUT_MODE, metavar='模式或列名',
-        help='auto 自动识别，device 取“设备名称”或“系统树节点”，symptom 取“故障现象”或“故障模式名称”，txt 每行一条。也可填中文列名。',
+        help='auto 自动识别，ontology 从系统与单机故障表抽样，device 查设备，symptom 查现象或故障模式，txt 每行一条。也可填中文列名。',
     )
     source.add_argument('--device', action='append', metavar='名称', help='直接查询设备名称，可重复传入。')
     source.add_argument('--symptom', action='append', metavar='描述', help='直接查询故障现象，可重复传入。')
     source.add_argument('--txt', metavar='路径', help='读取 TXT 文件，每行一条查询。')
     parser.add_argument('--sheet', help='Excel 工作表名称，默认读取第一张工作表。')
+    parser.add_argument('--sample-size', type=int, help=f'系统与单机故障表合计抽样条数，默认 {DEFAULT_SAMPLE_SIZE}。')
+    parser.add_argument('--seed', type=int, help='指定抽样随机种子，在同一份故障表上复现抽样。')
     parser.add_argument(
         '--graph', '--database', dest='graph_database', default=GRAPH_DATABASE,
         help='要查询的图谱数据库名，默认使用 GRAPH_DATABASE，留空使用后端默认图谱。',
@@ -71,7 +87,7 @@ def parse_args() -> argparse.Namespace:
         '-o',
         '--output',
         default='',
-        help='输出 .xlsx 路径，默认在输入文件同目录生成 <文件名>_top5.xlsx，故障现象列另存为 <文件名>_故障现象_top5.xlsx。',
+        help='Top5 结果 .xlsx 路径。故障表默认在原文件旁生成 <文件名>_top5.xlsx，抽样数据不单独保存。',
     )
     parser.add_argument(
         '--api-url',
@@ -106,19 +122,56 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def read_query_source(input_arg: str, sheet_name: str | None = None, mode: str = 'auto') -> tuple[str, list[str]]:
-    """返回实际使用的输入模式和按原顺序提取的查询，保留重复项。"""
+def sample_ontology_cases(
+    rows: Iterable[dict[Any, str]], headers: dict[Any, str], labels: tuple[str, ...],
+    sample_size: int, seed: int | None,
+) -> list[QueryCase]:
+    # 按列名定位，忽略排故流程和所有附加列。
+    columns = {}
+    for key, label in headers.items():
+        if label not in labels:
+            continue
+        if label in columns:
+            raise ValueError(f'表格中有多个“{label}”列，请指定唯一的列名。')
+        columns[label] = key
+
+    # 在同一列内去重，保持首次出现的顺序以便按种子复现。
+    unique = dict.fromkeys(
+        QueryCase(text, label)
+        for entry in rows
+        for label in labels
+        if (text := entry.get(columns[label], '').strip()) and ''.join(text.split()) != label
+    )
+    cases = list(unique)
+    if len(cases) > sample_size:
+        cases = random.Random(seed).sample(cases, sample_size)
+    print(f'从{"、".join(labels)}提取 {len(unique)} 条去重数据，选取 {len(cases)} 条测试。')
+    return cases
+
+
+def read_query_cases(
+    input_arg: str, sheet_name: str | None = None, mode: str = 'auto',
+    *, sample_size: int = DEFAULT_SAMPLE_SIZE, seed: int | None = None,
+) -> tuple[str, list[QueryCase]]:
+    """保留抽样查询的来源列，用于核对接口返回的节点层级。"""
+    if sample_size <= 0:
+        raise ValueError('--sample-size 必须是正整数。')
     mode = mode.strip().lower()
     mode = {'设备': 'device', '设备名称': 'device', '故障现象': 'symptom'}.get(mode, mode)
-    # 同一行中普通表头优先。明确指定 FMEA 列名时，只匹配该列。
+    if mode == '排故流程':
+        raise ValueError('排故流程不参与查询测试。')
+    sample_labels = ONTOLOGY_COLUMNS if mode in ('auto', 'ontology') else ()
+    if mode in ONTOLOGY_COLUMNS:
+        sample_labels = (mode,)
+    # 在普通清单和 FMEA 表头之间优先选普通表头。
     wanted = [
         (key, label)
         for schema in (TABLE_COLUMNS, FMEA_COLUMNS)
         for key, label in schema.items()
         if mode in ('auto', key, label)
     ]
-    if mode != 'txt' and not wanted:
-        raise ValueError('请选择 auto、device、symptom、txt，或指定“系统树节点”“故障模式名称”等支持的列名。')
+    if mode != 'txt' and not wanted and not sample_labels:
+        raise ValueError('请选择 auto、ontology、device、symptom、txt，或指定支持的中文列名。')
 
     path = Path(input_arg)
     if input_arg != '-' and not path.is_file():
@@ -129,7 +182,7 @@ def read_query_source(input_arg: str, sheet_name: str | None = None, mode: str =
         if mode not in ('auto', 'txt'):
             raise ValueError('TXT 每行一条查询，请使用 auto 或 txt 模式。')
         content = sys.stdin.read() if input_arg == '-' else read_text_with_fallback(path)
-        return 'txt', [line.strip() for line in content.splitlines() if line.strip()]
+        return 'txt', [QueryCase(line.strip()) for line in content.splitlines() if line.strip()]
     if mode == 'txt':
         raise ValueError('txt 模式需要 .txt 文件。')
 
@@ -145,6 +198,8 @@ def read_query_source(input_arg: str, sheet_name: str | None = None, mode: str =
 
     for row in rows:
         headers = {key: ''.join(value.split()) for key, value in row.items()}
+        if sample_labels and all(label in headers.values() for label in sample_labels):
+            return 'ontology', sample_ontology_cases(rows, headers, sample_labels, sample_size, seed)
         for selected, label in wanted:
             columns = [key for key, value in headers.items() if value == label]
             if len(columns) > 1:
@@ -153,13 +208,26 @@ def read_query_source(input_arg: str, sheet_name: str | None = None, mode: str =
                 if label == FMEA_COLUMNS[selected]:
                     print(f'从 FMEA 表的“{label}”列读取查询内容。')
                 values = (entry.get(columns[0], '').strip() for entry in rows)
-                return selected, [value for value in values if value]
-    expected = '或'.join(f'“{label}”' for _, label in wanted)
-    raise ValueError(f'表格中未找到{expected}列，请检查表头或工作表。')
+                return selected, [QueryCase(value) for value in values if value]
+    expected = [f'“{label}”列' for _, label in wanted]
+    if sample_labels:
+        expected.append('、'.join(sample_labels) + '列')
+    raise ValueError(f'表格中未找到{"或".join(expected)}，请检查表头或工作表。')
 
 
-def read_queries(input_arg: str, sheet_name: str | None = None, mode: str = 'auto') -> list[str]:
-    return read_query_source(input_arg, sheet_name, mode)[1]
+def read_query_source(
+    input_arg: str, sheet_name: str | None = None, mode: str = 'auto',
+    *, sample_size: int = DEFAULT_SAMPLE_SIZE, seed: int | None = None,
+) -> tuple[str, list[str]]:
+    selected, cases = read_query_cases(input_arg, sheet_name, mode, sample_size=sample_size, seed=seed)
+    return selected, [case.text for case in cases]
+
+
+def read_queries(
+    input_arg: str, sheet_name: str | None = None, mode: str = 'auto',
+    *, sample_size: int = DEFAULT_SAMPLE_SIZE, seed: int | None = None,
+) -> list[str]:
+    return read_query_source(input_arg, sheet_name, mode, sample_size=sample_size, seed=seed)[1]
 
 
 def read_text_with_fallback(path: Path) -> str:
@@ -218,20 +286,46 @@ def list_graphs(api_url: str, timeout: float) -> None:
         print(f"{database}\t{graph.get('name') or database}\t{status}")
 
 
+def exact_match_rank(case: QueryCase, matches: list[dict[str, Any]]) -> int | None:
+    """名称和层级同时相符才算命中，名称沿用后端忽略空白和大小写的规则。"""
+    expected = ''.join(case.text.split()).lower()
+    for match in matches:
+        if match['level'] == case.expected_level and ''.join(match['name'].split()).lower() == expected:
+            return match['rank']
+    return None
+
+
 def build_result_rows(
-    queries: list[str], api_url: str, timeout: float, detail: bool, graph_database: str = '',
+    queries: list[QueryCase] | list[str], api_url: str, timeout: float, detail: bool, graph_database: str = '',
     *, input_label: str = '设备名称',
 ) -> list[list[str]]:
     rows = [[input_label, 'top1', 'top2', 'top3', 'top4', 'top5']]
     total = len(queries)
+    tested = with_results = top1_hits = top5_hits = 0
     for index, query in enumerate(queries, start=1):
-        top_matches = query_current_api(api_url, query, timeout, graph_database)
+        case = QueryCase(query) if isinstance(query, str) else query
+        top_matches = query_current_api(api_url, case.text, timeout, graph_database)
         top_values = [format_match(match, detail) for match in top_matches]
         top_values.extend([''] * (TOP_COUNT - len(top_values)))
-        rows.append([query, *top_values])
+        rows.append([case.text, *top_values])
 
-        top1 = top_values[0] if top_values else ''
-        print(f'[{index}/{total}] {query} -> {top1 or "未匹配"}', flush=True)
+        top1 = top_values[0] or '未匹配'
+        if case.expected_level:
+            tested += 1
+            with_results += bool(top_matches)
+            rank = exact_match_rank(case, top_matches)
+            top1_hits += rank == 1
+            top5_hits += rank is not None
+            verdict = f'Top{rank} 命中' if rank is not None else 'Top5 未命中'
+            if top_matches and not detail:
+                top1 += f'（{top_matches[0]["level"] or "层级未知"}）'
+            print(f'[{index}/{total}] [{case.expected_level}] {case.text} -> {top1}，{verdict}', flush=True)
+        else:
+            print(f'[{index}/{total}] {case.text} -> {top1}', flush=True)
+    if tested:
+        print(f'共测试 {tested} 条，有候选 {with_results} 条，无候选 {tested - with_results} 条。'
+              f'名称和层级均匹配的 Top1 命中 {top1_hits}/{tested}（{top1_hits / tested:.1%}），'
+              f'Top5 命中 {top5_hits}/{tested}（{top5_hits / tested:.1%}）。')
     return rows
 
 
@@ -557,11 +651,16 @@ def main() -> int:
     try:
         if args.device or args.symptom:
             mode = 'device' if args.device else 'symptom'
-            queries = [text.strip() for text in (args.device or args.symptom) if text.strip()]
+            queries = [QueryCase(text.strip()) for text in (args.device or args.symptom) if text.strip()]
         else:
             if not args.input.strip():
                 raise ValueError('请填写 INPUT_FILE 或传入文件路径，也可以用 --device 或 --symptom 直接查询。')
-            mode, queries = read_query_source(args.input, args.sheet, args.mode)
+            mode, queries = read_query_cases(
+                args.input, args.sheet, args.mode,
+                sample_size=DEFAULT_SAMPLE_SIZE if args.sample_size is None else args.sample_size, seed=args.seed,
+            )
+        if mode != 'ontology' and (args.sample_size is not None or args.seed is not None):
+            raise ValueError('--sample-size 和 --seed 仅用于系统与单机故障表抽样。')
         output_path = Path(args.output) if args.output else default_output_path(args.input, mode)
         if args.input and args.input != '-' and output_path.exists() and output_path.samefile(args.input):
             raise ValueError('输出路径与输入文件相同，请指定其他输出文件。')

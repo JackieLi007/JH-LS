@@ -193,6 +193,128 @@ class QueryInputTests(unittest.TestCase):
         self.assertEqual(self.run_batch(path), (0, expected, ''))
         self.assertEqual(self.first_column('测试_故障现象_top5.xlsx'), ['故障现象', *expected])
 
+    def test_ontology_queries_each_distinct_column_value_and_only_exports_results(self):
+        path = self.path.with_suffix('.csv')
+        path.write_text(
+            '故障清单\n'
+            '单机,排故流程,系统级故障模式, 系 统 ,系统级故障现象,备注,单机级故障模式,"单机级\n故障现象"\n'
+            ' 泵 ,检查线路,供电异常,供电系统,失去供电,忽略,供电异常,"电压偏低,无法启动"\n'
+            '泵,"1. 检查\n2. 复测", 供电异常 ,供电系统, ,忽略,,\n',
+            encoding='utf-8-sig',
+        )
+        original = path.read_bytes()
+        sent = []
+
+        def respond(request, timeout):
+            self.assertEqual(request.get_header('X-kg-database'), 'kg-faults')
+            sent.append(json.loads(request.data))
+            return io.BytesIO(b'{"result":{"topMatches":[]}}')
+
+        with patch.object(sys, 'argv', ['batch', str(path), '--graph', 'kg-faults']), \
+                patch.object(batch.urlrequest, 'urlopen', respond), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(batch.main(), 0, errors.getvalue())
+        expected = ['供电系统', '供电异常', '失去供电', '泵', '供电异常', '电压偏低,无法启动']
+        self.assertCountEqual(sent, [{'text': text} for text in expected])
+        self.assertCountEqual(path.parent.iterdir(), [path, path.with_name('测试_top5.xlsx')])
+        self.assertEqual(self.first_column('测试_top5.xlsx'), ['抽样查询内容', *(body['text'] for body in sent)])
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_ontology_samples_200_total_by_default_and_can_repeat_a_smaller_sample(self):
+        headers = ['系统', '系统级故障模式', '系统级故障现象', '单机', '单机级故障模式', '单机级故障现象']
+        data = [[f'{label}-{i}' for label in headers] for i in range(50)]
+        batch.write_xlsx([headers, *data], self.path)
+        code, sent, errors = self.run_batch(self.path, '--sheet', 'Top5')
+        self.assertEqual((code, errors), (0, ''))
+        self.assertEqual(len(sent), 200)
+        self.assertEqual(len(set(sent)), 200)
+        self.assertLessEqual(set(sent), {value for row in data for value in row})
+        self.assertEqual(self.first_column('测试_top5.xlsx'), ['抽样查询内容', *sent])
+
+        args = [self.path, '--mode', 'ontology', '--sample-size', '12', '--seed']
+        code, first, errors = self.run_batch(*args, '42')
+        self.assertEqual((code, len(first), errors), (0, 12, ''))
+        self.assertEqual(self.run_batch(*args, '42'), (0, first, ''))
+        self.assertNotEqual(set(self.run_batch(*args, '43')[1]), set(first))
+        self.assertCountEqual(self.path.parent.iterdir(), [self.path, self.path.with_name('测试_top5.xlsx')])
+
+    def test_ontology_can_limit_queries_to_one_column_and_rejects_invalid_input(self):
+        path = self.path.with_suffix('.csv')
+        path.write_text(
+            '系统,系统级故障模式,系统级故障现象,单机,单机级故障模式,单机级故障现象,排故流程\n'
+            '控制系统,无法控制,无响应,伺服机构,停机,伺服机构不动作,检查供电\n',
+            encoding='utf-8',
+        )
+        result = path.with_name('现象查询结果.xlsx')
+        self.assertEqual(self.run_batch(path, '--mode', '单机级故障现象', '-o', result), (0, ['伺服机构不动作'], ''))
+        self.assertCountEqual(path.parent.iterdir(), [path, result])
+        self.assertEqual(self.first_column(result.name), ['抽样查询内容', '伺服机构不动作'])
+        for args in [('--mode', '排故流程'), ('--sample-size', '0'), ('--sample-size', '-1')]:
+            with self.subTest(args=args):
+                code, sent, errors = self.run_batch(path, *args)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(sent, [])
+                self.assertTrue(errors)
+
+    def test_ontology_xlsx_checks_name_and_level_and_counts_empty_responses(self):
+        # 七列源表包含稀疏行，旧版 Top5 导出器只写六列。
+        headers = ['系统', '系统级故障模式', '系统级故障现象', '单机', '单机级故障模式', '单机级故障现象', '排故流程']
+        header_xml = ''.join(batch.build_cell_xml(1, i, label, 1) for i, label in enumerate(headers, 1))
+        data_xml = ''.join(batch.build_cell_xml(2, i, value, 2) for i, value in [
+            (1, '系统 A'), (4, '伺服机构'), (5, '卡滞'), (6, '伺服机构不动作'), (7, '检查线路'),
+        ])
+        with zipfile.ZipFile(self.path, 'w') as book:
+            book.writestr('xl/workbook.xml', batch.build_workbook_xml())
+            book.writestr('xl/_rels/workbook.xml.rels', batch.build_workbook_rels_xml())
+            ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+            book.writestr('xl/worksheets/sheet1.xml', f'''<worksheet xmlns="{ns}"><sheetData>
+                <row r="1">{header_xml}</row><row r="2">{data_xml}</row>
+            </sheetData></worksheet>''')
+
+        responses = {
+            '系统 A': [{'name': '系统a', 'level': '系统'}],
+            '伺服机构': [{'name': '伺服机构', 'level': '系统'}, {'name': '伺服机构', 'level': '单机'}],
+            '卡滞': [{'name': '卡滞', 'level': '系统级故障模式'}, {'name': '其他', 'level': '单机级故障模式'}],
+            '伺服机构不动作': [],
+        }
+
+        def respond(url, body, timeout, graph):
+            return {'result': {'topMatches': responses[body['text']]}}
+
+        with patch.object(sys, 'argv', ['batch', str(self.path)]), \
+                patch.object(batch, 'request_json', side_effect=respond) as request, \
+                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(batch.main(), 0, errors.getvalue())
+        self.assertEqual(request.call_count, 4)
+        result = self.path.with_name('测试_top5.xlsx')
+        self.assertCountEqual(self.path.parent.iterdir(), [self.path, result])
+        with zipfile.ZipFile(result) as book:
+            workbook = ET.fromstring(book.read('xl/workbook.xml'))
+            self.assertEqual([s.get('name') for s in workbook.findall('.//{*}sheet')], ['Top5'])
+            sheet = ET.fromstring(book.read('xl/worksheets/sheet1.xml'))
+        rows = [[cell.findtext('.//{*}t', '') for cell in row.findall('{*}c')] for row in sheet.findall('.//{*}row')]
+        self.assertEqual(rows[0], ['抽样查询内容', 'top1', 'top2', 'top3', 'top4', 'top5'])
+        self.assertEqual(len(rows), 5)
+        for query, *candidates in rows[1:]:
+            names = [match['name'] for match in responses[query]]
+            self.assertEqual(candidates, names + [''] * (5 - len(names)))
+        for text in ['[单机] 伺服机构', 'Top2 命中', '无候选 1 条', 'Top1 命中 1/4', 'Top5 命中 2/4']:
+            self.assertIn(text, output.getvalue())
+
+    def test_bad_or_empty_ontology_input_never_calls_backend(self):
+        path = self.path.with_suffix('.csv')
+        headers = '系统,系统级故障模式,系统级故障现象,单机,单机级故障模式,单机级故障现象,排故流程'
+        for content, expected in [
+            (headers + ', 单 机\n,,,,,,,,', '多个“单机”'),
+            (headers + '\n,,,,,,检查线路', '没有可测试'),
+            (headers.replace('系统级故障模式', '备注') + '\n控制系统,,,,,,', '系统级故障模式'),
+        ]:
+            with self.subTest(content=content):
+                path.write_text(content, encoding='utf-8')
+                code, sent, errors = self.run_batch(path, '--mode', 'ontology')
+                self.assertEqual((code, sent), (1, []))
+                self.assertIn(expected, errors)
+
     def test_fmea_tree_node_and_failure_mode_are_separate_inputs(self):
         batch.write_xlsx([
             ['系统树节点', '功能', '故障模式名称', '故障原因', '高一层次影响', '最终影响'],
