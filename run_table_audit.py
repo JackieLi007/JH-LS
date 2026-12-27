@@ -12,12 +12,15 @@ from table_audit.matching import confirm_cli
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if not argv:
+    if not argv or list(argv) == ["--example"]:
         from table_audit.window import launch
 
-        launch()
+        launch(example=bool(argv))
         return 0
-    cli = argparse.ArgumentParser(description="表格预期、项目抽取和 Neo4j 抽样核验")
+    cli = argparse.ArgumentParser(
+        description="表格预期、项目抽取和 Neo4j 抽样核验",
+        epilog="不带参数打开空白窗口。单独使用 --example 打开系统与单机故障排查样例预览。",
+    )
     cli.add_argument("table", type=Path, help="CSV 或 XLSX")
     cli.add_argument("--ontology", required=True, type=Path, help="系统本体 JSON")
     cli.add_argument("--version", type=int)

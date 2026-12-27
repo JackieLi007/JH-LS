@@ -116,6 +116,14 @@ class Window:
             relx=0.5, rely=0.54, anchor="center"
         )
 
+    def load_example(self):
+        folder = Path(__file__).resolve().parent / "示例"
+        self.table.set(str(folder / "系统与单机故障排查样表.csv"))
+        self.onto.set(str(folder / "系统与单机故障排查本体.json"))
+        self.sheets.configure(values=["CSV"])
+        self.sheet.set("CSV")
+        self.match()
+
     def pick(self, i):
         path = filedialog.askopenfilename(
             filetypes=[("本体 JSON", "*.json") if i else ("表格", "*.csv *.xlsx")]
@@ -412,7 +420,9 @@ class Window:
                 grid.insert("", "end", values=[name] + [g[kind].get(name, 0) for g in groups])
 
 
-def launch():
+def launch(*, example=False):
     root = tk.Tk()
-    Window(root)
+    window = Window(root)
+    if example:
+        window.load_example()
     root.mainloop()

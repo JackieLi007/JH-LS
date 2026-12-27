@@ -1,0 +1,84 @@
+{
+  "id": "1d420621-14e7-4705-9651-4b1b5a4f308b",
+  "name": "系统与单机故障排查本体",
+  "versions": [
+    {
+      "number": 1,
+      "savedAt": "2026-12-27T13:40:51.677010+00:00",
+      "nodeTypes": [
+        {
+          "id": "system",
+          "name": "系统"
+        },
+        {
+          "id": "system-mode",
+          "name": "系统级故障模式"
+        },
+        {
+          "id": "system-symptom",
+          "name": "系统级故障现象"
+        },
+        {
+          "id": "unit",
+          "name": "单机"
+        },
+        {
+          "id": "unit-mode",
+          "name": "单机级故障模式"
+        },
+        {
+          "id": "unit-symptom",
+          "name": "单机级故障现象"
+        },
+        {
+          "id": "procedure",
+          "name": "排故流程"
+        }
+      ],
+      "relationTypes": [
+        {
+          "id": "system-has-mode",
+          "name": "具有",
+          "sourceType": "system",
+          "targetType": "system-mode"
+        },
+        {
+          "id": "system-mode-symptom",
+          "name": "体现为",
+          "sourceType": "system-mode",
+          "targetType": "system-symptom"
+        },
+        {
+          "id": "system-contains-unit",
+          "name": "包含",
+          "sourceType": "system",
+          "targetType": "unit"
+        },
+        {
+          "id": "unit-has-mode",
+          "name": "具有",
+          "sourceType": "unit",
+          "targetType": "unit-mode"
+        },
+        {
+          "id": "unit-mode-symptom",
+          "name": "体现为",
+          "sourceType": "unit-mode",
+          "targetType": "unit-symptom"
+        },
+        {
+          "id": "unit-mode-causes-system-mode",
+          "name": "导致",
+          "sourceType": "unit-mode",
+          "targetType": "system-mode"
+        },
+        {
+          "id": "unit-mode-procedure",
+          "name": "对应",
+          "sourceType": "unit-mode",
+          "targetType": "procedure"
+        }
+      ]
+    }
+  ]
+}

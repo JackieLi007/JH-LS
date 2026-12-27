@@ -47,6 +47,36 @@ class TableAuditTest(unittest.TestCase):
             "组件故障模式,零部组件,编号\n短路,A,101\n短路,B,102\n短路,B,102\n开路,C,103\n", encoding="utf8"
         )
 
+    def test_system_unit_example_matches_all_seven_directed_relations(self):
+        folder = Path(__file__).resolve().parents[1] / "table_audit" / "示例"
+        self.a.table = folder / "系统与单机故障排查样表.csv"
+        self.a.ontology = folder / "系统与单机故障排查本体.json"
+        snapshot = preview(self.a)
+        meta, records, version, plan = snapshot
+        self.assertEqual(list(records), [2])
+        values = records[2]
+        self.assertEqual(len(values[6].splitlines()), 4)
+        mapping = plan.mapping()
+        self.assertEqual(len(mapping["relationMappings"]), 7)
+        content, refs = calculate(self.a, snapshot, mapping)
+        expected = {
+            (values[i], relation, values[j])
+            for i, relation, j in [
+                (0, "具有", 1),
+                (1, "体现为", 2),
+                (0, "包含", 3),
+                (3, "具有", 4),
+                (4, "体现为", 5),
+                (4, "导致", 1),
+                (4, "对应", 6),
+            ]
+        }
+        self.assertEqual({(t[1], t[3], t[5]) for t in refs}, expected)
+        self.assertEqual(meta["预期"]["关系名称数"], 5)
+        payload = extract(meta, version, content, mapping)
+        self.assertEqual(payload["counts"], {"entities": 7, "relations": 7, "triples": 7})
+        self.assertEqual(group(extraction_rows(payload))[0], {t: {2} for t in refs})
+
     def test_confirm_before_read_or_write(self):
         with (
             patch("builtins.input", return_value="n"),
