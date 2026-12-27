@@ -193,6 +193,48 @@ class QueryInputTests(unittest.TestCase):
         self.assertEqual(self.run_batch(path), (0, expected, ''))
         self.assertEqual(self.first_column('测试_故障现象_top5.xlsx'), ['故障现象', *expected])
 
+    def test_fmea_tree_node_and_failure_mode_are_separate_inputs(self):
+        batch.write_xlsx([
+            ['系统树节点', '功能', '故障模式名称', '故障原因', '高一层次影响', '最终影响'],
+            ['01-泵', '加压', '出口压力不足', '磨损', '流量下降', '供液不足'],
+            ['01-泵', '加压', '介质外漏', '密封损坏'],
+            ['2号阀', '关断', '介质外漏'],
+        ], self.path)
+        devices = ['01-泵', '01-泵', '2号阀']
+        faults = ['出口压力不足', '介质外漏', '介质外漏']
+        for mode, expected in [('auto', devices), ('device', devices), ('symptom', faults)]:
+            with self.subTest(mode=mode):
+                args = [] if mode == 'auto' else ['--mode', mode]
+                self.assertEqual(self.run_batch(self.path, '--sheet', 'Top5', *args), (0, expected, ''))
+                if mode == 'symptom':
+                    self.assertEqual(self.first_column('测试_故障现象_top5.xlsx'), ['故障现象', *faults])
+                else:
+                    self.assertEqual(self.first_column('测试_top5.xlsx'), ['设备名称', *devices])
+
+    def test_fmea_headers_can_move_and_have_whitespace_or_blank_rows(self):
+        path = self.path.with_suffix('.csv')
+        path.write_text('FMEA表\n故障原因,"故障模式\n名称", 系统树 节点 \n'
+                        '阻塞,压力过高,泵\n受损,,阀\n,无法启动,\n', encoding='utf-8-sig')
+        self.assertEqual(self.run_batch(path), (0, ['泵', '阀'], ''))
+        self.assertEqual(self.run_batch(path, '--mode', '故障现象'), (0, ['压力过高', '无法启动'], ''))
+        self.assertEqual(self.run_batch(path, '--mode', '设备名称'), (0, ['泵', '阀'], ''))
+
+    def test_standard_columns_take_priority_unless_fmea_header_is_explicit(self):
+        batch.write_xlsx([
+            ['系统树节点', '故障模式名称', '设备名称', '故障现象'],
+            ['支路', '无法关断', '电磁阀', '流量持续偏大'],
+        ], self.path)
+        for mode, expected in [('auto', '电磁阀'), ('device', '电磁阀'), ('symptom', '流量持续偏大'),
+                               ('系统树节点', '支路'), ('故障模式名称', '无法关断')]:
+            with self.subTest(mode=mode):
+                self.assertEqual(self.run_batch(self.path, '--mode', mode), (0, [expected], ''))
+
+    def test_ambiguous_fmea_header_is_rejected_before_any_request(self):
+        batch.write_xlsx([['系统树节点', '故障模式名称', '故障 模式名称'], ['泵', '开路', '短路']], self.path)
+        code, sent, message = self.run_batch(self.path, '--mode', 'symptom')
+        self.assertEqual((code, sent), (1, []))
+        self.assertIn('多个“故障模式名称”', message)
+
     def test_auto_reads_txt_in_order_preserving_numbers_and_repetitions(self):
         path = self.path.with_suffix('.TXT')
         expected = ['01-泵', '电压下降', '01-泵']

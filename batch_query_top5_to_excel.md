@@ -1,6 +1,6 @@
 # 批量查询与 Top5 导出使用说明
 
-[`batch_query_top5_to_excel.py`](./batch_query_top5_to_excel.py) 可以按**设备名称**、**故障现象**或 **TXT 中的文本**逐条查询知识图谱。每条输入在 Excel 中占一行，最多列出 5 个匹配节点。
+[`batch_query_top5_to_excel.py`](./batch_query_top5_to_excel.py) 可以从普通清单、FMEA 表或 TXT 中逐条读取查询内容。每条输入在 Excel 中占一行，最多列出 5 个匹配节点。
 
 ## 快速开始
 
@@ -28,7 +28,7 @@ python .\batch_query_top5_to_excel.py --txt ".\查询.txt"
 
 ## 准备输入
 
-### 方式一和方式二 · 从表格选择一列
+### 从普通清单选择一列
 
 支持 `.xlsx` 和逗号分隔的 `.csv`。表中只需有本次要查询的列。假设 `清单.xlsx` 的内容如下。
 
@@ -54,7 +54,27 @@ python .\batch_query_top5_to_excel.py ".\清单.xlsx" --sheet "故障记录" --m
 python .\batch_query_top5_to_excel.py ".\清单.csv" --mode device -o ".\结果\设备查询.xlsx"
 ```
 
-### 方式三 · 从 TXT 逐行读取
+### 直接使用 FMEA 表
+
+无需修改原表的列名。以工作表 `样例数据` 为例，脚本按表头定位数据，调整列的顺序也能读取。
+
+| 查询内容 | 示例源列 | 命令参数 | 导出首列 |
+| --- | --- | --- | --- |
+| 设备 | A 列“系统树节点” | `--mode device` 或 `--mode 系统树节点` | 设备名称 |
+| 故障模式 | C 列“故障模式名称” | `--mode symptom` 或 `--mode 故障模式名称` | 故障现象 |
+
+将示例路径换成实际文件路径。下面两条命令分别查询两列，结果分开保存。
+
+```powershell
+python .\batch_query_top5_to_excel.py ".\样例数据2(1).xlsx" --mode device --sheet "样例数据" -o ".\结果\系统树节点_top5.xlsx"
+python .\batch_query_top5_to_excel.py ".\样例数据2(1).xlsx" --mode symptom --sheet "样例数据" -o ".\结果\故障模式名称_top5.xlsx"
+```
+
+在这份 FMEA 表中，省略 `--mode` 时默认查“系统树节点”。如果同一行还包含普通清单表头，`auto`、`device` 和 `symptom` 会优先使用对应的普通列。要精确指定 FMEA 列，可直接使用 `--mode 系统树节点` 或 `--mode 故障模式名称`。
+
+每行只把选中列的非空内容发给 `/api/query`，不拼接功能、故障原因或影响等字段。即使同一设备对应多条故障记录，设备查询也会保留每一行。
+
+### 从 TXT 逐行读取
 
 `查询.txt` 可以混写设备名和故障描述。每个非空行都会发起一次查询，第一行也会参与查询，请勿添加表头、序号或注释。
 
@@ -98,7 +118,7 @@ GRAPH_DATABASE = ''
 
 | 参数 | 用途 |
 | --- | --- |
-| `--mode` | 可选 `auto`、`device`、`symptom`、`txt`，默认取 `INPUT_MODE` |
+| `--mode` | 可选 `auto`、`device`、`symptom`、`txt` 或上文支持的中文列名，默认取 `INPUT_MODE` |
 | `--list-graphs` | 列出已登记的数据库名、图谱名称和可用状态，然后退出 |
 | `--graph` 或 `--database` | 填上一步列出的**数据库名**。省略时取 `GRAPH_DATABASE`，留空使用后端默认图谱 |
 | `--detail` | 在候选单元格中追加接口返回的匹配方式、节点 ID、层级、所属对象、分数、置信度和关键词，便于区分同名节点 |
@@ -126,7 +146,7 @@ python .\batch_query_top5_to_excel.py ".\清单.xlsx" --mode symptom --graph neo
 | 现象 | 处理方法 |
 | --- | --- |
 | 提示填写 `INPUT_FILE` | 在命令中传入文件路径，或用 `--device`、`--symptom` 直接查询 |
-| 未找到指定列或列名重复 | 核对 `--sheet`、`--mode` 和表头。使用“设备名称”或“故障现象”，并确保所选列名只出现一次 |
+| 未找到指定列或列名重复 | 核对 `--sheet` 和 `--mode`。表头支持“设备名称”“故障现象”“系统树节点”和“故障模式名称”，所选列名应只出现一次 |
 | 读取 Excel 时找不到 `import_fault_graph.py` | 保留项目中的 `Rocket Fault/import_fault_graph.py`，脚本复用其中的 Excel 解析器 |
 | 无法连接后端或图谱不可用 | 用 `--list-graphs` 检查连接。连接失败时核对后端地址和端口，图谱不可用时检查 Neo4j 服务及后端连接配置 |
 | 中途报错，未生成新文件 | 脚本在全部查询完成后统一写入。连接超时、图谱选择错误等会中止本批次，排除问题后重新运行 |

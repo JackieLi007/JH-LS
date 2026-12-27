@@ -20,12 +20,13 @@ from xml.sax.saxutils import escape
 
 # 在引号内填写 .xlsx、.csv 或 .txt 路径，也可运行时传入。
 INPUT_FILE = r''
-# auto 自动识别，表格两列都有时优先设备名称。
-# device 读取“设备名称”列，symptom 读取“故障现象”列，txt 每行一条。
+# auto 自动识别，普通清单优先“设备名称”，FMEA 表优先“系统树节点”。
+# device 查设备，symptom 查故障现象或故障模式，txt 每行一条。
 INPUT_MODE = 'auto'
 # 留空使用后端默认图谱。运行 --list-graphs 可查看各图谱的数据库名。
 GRAPH_DATABASE = ''
 TABLE_COLUMNS = {'device': '设备名称', 'symptom': '故障现象'}
+FMEA_COLUMNS = {'device': '系统树节点', 'symptom': '故障模式名称'}
 INPUT_LABELS = {**TABLE_COLUMNS, 'txt': '输入内容'}
 PROJECT_ROOT = Path(__file__).resolve().parent
 TOP_COUNT = 5
@@ -34,12 +35,14 @@ DEFAULT_API_URL = 'http://127.0.0.1:5001/api/query'
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description='按设备名称、故障现象或 TXT 文本逐条调用 /api/query，导出 Top5 到 Excel。',
+        description='从普通清单、FMEA 表或 TXT 逐条调用 /api/query，导出 Top5 到 Excel。',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             '示例\n'
             '  %(prog)s 清单.xlsx --mode device\n'
             '  %(prog)s 清单.xlsx --mode symptom\n'
+            '  %(prog)s FMEA.xlsx --mode 系统树节点\n'
+            '  %(prog)s FMEA.xlsx --mode 故障模式名称\n'
             '  %(prog)s --txt 查询.txt\n'
             '  %(prog)s --device "1号泵"\n'
             '  %(prog)s --symptom "通电后阀门打不开"\n'
@@ -52,8 +55,8 @@ def parse_args() -> argparse.Namespace:
     )
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
-        '--mode', default=INPUT_MODE, metavar='{auto,device,symptom,txt}',
-        help='device 取“设备名称”，symptom 取“故障现象”，txt 每行一条。也可填中文列名。auto 自动识别，两列都有时选设备名称。',
+        '--mode', default=INPUT_MODE, metavar='模式或列名',
+        help='auto 自动识别，device 取“设备名称”或“系统树节点”，symptom 取“故障现象”或“故障模式名称”，txt 每行一条。也可填中文列名。',
     )
     source.add_argument('--device', action='append', metavar='名称', help='直接查询设备名称，可重复传入。')
     source.add_argument('--symptom', action='append', metavar='描述', help='直接查询故障现象，可重复传入。')
@@ -107,8 +110,15 @@ def read_query_source(input_arg: str, sheet_name: str | None = None, mode: str =
     """返回实际使用的输入模式和按原顺序提取的查询，保留重复项。"""
     mode = mode.strip().lower()
     mode = {'设备': 'device', '设备名称': 'device', '故障现象': 'symptom'}.get(mode, mode)
-    if mode != 'auto' and mode not in INPUT_LABELS:
-        raise ValueError('请选择 auto、device（设备名称）、symptom（故障现象）或 txt。')
+    # 同一行中普通表头优先。明确指定 FMEA 列名时，只匹配该列。
+    wanted = [
+        (key, label)
+        for schema in (TABLE_COLUMNS, FMEA_COLUMNS)
+        for key, label in schema.items()
+        if mode in ('auto', key, label)
+    ]
+    if mode != 'txt' and not wanted:
+        raise ValueError('请选择 auto、device、symptom、txt，或指定“系统树节点”“故障模式名称”等支持的列名。')
 
     path = Path(input_arg)
     if input_arg != '-' and not path.is_file():
@@ -133,17 +143,18 @@ def read_query_source(input_arg: str, sheet_name: str | None = None, mode: str =
     else:
         raise ValueError('请使用 .xlsx、.csv 或 .txt 文件。')
 
-    wanted = TABLE_COLUMNS if mode == 'auto' else {mode: TABLE_COLUMNS[mode]}
     for row in rows:
         headers = {key: ''.join(value.split()) for key, value in row.items()}
-        for selected, label in wanted.items():
+        for selected, label in wanted:
             columns = [key for key, value in headers.items() if value == label]
             if len(columns) > 1:
                 raise ValueError(f'表格中有多个“{label}”列，请指定唯一的列名。')
             if columns:
+                if label == FMEA_COLUMNS[selected]:
+                    print(f'从 FMEA 表的“{label}”列读取查询内容。')
                 values = (entry.get(columns[0], '').strip() for entry in rows)
                 return selected, [value for value in values if value]
-    expected = '或'.join(f'“{label}”' for label in wanted.values())
+    expected = '或'.join(f'“{label}”' for _, label in wanted)
     raise ValueError(f'表格中未找到{expected}列，请检查表头或工作表。')
 
 
