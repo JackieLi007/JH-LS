@@ -459,6 +459,27 @@ class FmeaIndexTests(unittest.TestCase):
                 self.assertEqual(fields['occurrenceRating'], 'D类')
                 self.assertEqual(fields['countermeasures'], '检查线路')
 
+    def test_have_links_resolve_owner_and_siblings_without_absorbing_attributes(self):
+        nodes = [
+            node('owner', '箭上动力测控组合', '单机'),
+            node('fault', '输入电压偏差', '单机级故障模式'),
+            node('sibling', '供电开路', '单机级故障模式'),
+            node('phase', '通电', '发生阶段'),
+        ]
+        edges = [
+            edge('owner', '具有', 'fault'), edge('owner', '存在故障', 'sibling'),
+            edge('fault', '具有', 'phase'),
+        ]
+        for focus in ('owner', 'fault'):
+            with self.subTest(focus=focus):
+                session = NeighborhoodSession(service, nodes, edges)
+                local = service.fetch_fmea_context(session, focus)
+                records = service.build_fmea_records(focus, *local, service.normalize_relation_type)
+                self.assertEqual({record['id'] for record in records}, {'fault', 'sibling'})
+                props = next(record['_properties'] for record in records if record['id'] == 'fault')
+                self.assertEqual(props['productName'], '箭上动力测控组合')
+                self.assertEqual(props['taskPhase'], '通电')
+
     def test_isolated_fault_and_missing_node_need_no_global_fallback(self):
         session = NeighborhoodSession(service, [node('fault', '开路', 'UnitFailureMode', faultReason='断线')], [])
         nodes, edges = service.fetch_fmea_context(session, 'fault')

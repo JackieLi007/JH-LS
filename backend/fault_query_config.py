@@ -33,7 +33,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     'relationGroups': {
         'hierarchy': ['包含', 'INCLUDE', '功能', 'HAS_FUNCTION'],
-        'fault_link': ['存在故障', '故障模式', 'HAS_FAILURE_MODE'],
+        'fault_link': ['存在故障', '故障模式', 'HAS_FAILURE_MODE', '具有'],
         'attribute_link': [
             '有', 'HAS',
             '发生阶段', '发生概率', '严酷度等级', '是否单点',
@@ -140,7 +140,8 @@ def match_mapping(values: list[Any], mapping: dict[str, list[str]], fallback: st
     for group, aliases in mapping.items():
         for alias in aliases:
             normalized_alias = normalized_mapping_value(alias)
-            if not normalized_alias:
+            # “具有” is an exact alias only. Never match it inside “具有技术要求” etc.
+            if not normalized_alias or (group == 'fault_link' and normalized_alias == '具有'):
                 continue
             if any(normalized_alias in value for value in normalized_values) and len(normalized_alias) > best_length:
                 best_match = group
@@ -164,8 +165,18 @@ def semantic_role_for_node(node: dict[str, Any]) -> str:
     )
 
 
-def relation_group_for_edge(edge: dict[str, Any]) -> str:
+def relation_group_for_edge(
+    edge: dict[str, Any], nodes_by_id: dict[str, dict[str, Any]] | None = None,
+) -> str:
     config = fault_query_config()
+    # Preserve the endpoint-aware classification when ranking or displaying a saved edge.
+    group = edge.get('relationGroup')
+    if group in config['relationGroups']:
+        return group
+    if edge.get('rawRelationType') == '具有' and nodes_by_id is not None:
+        roles = {semantic_role_for_node(nodes_by_id[node_id]) for node_id in (edge['from'], edge['to'])}
+        if roles != {'entity', 'fault_mode'}:
+            return 'attribute_link'
     return match_mapping(
         [
             edge.get('relation_group'),

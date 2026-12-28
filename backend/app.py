@@ -1791,11 +1791,11 @@ def fetch_graph_from_neo4j(*, materialize_attributes: bool = True) -> dict[str, 
         if is_ontology_placeholder_record(record):
             continue
         nodes.append(build_node_view(record))
-    visible_node_ids = {node['id'] for node in nodes}
+    nodes_by_id = {node['id']: node for node in nodes}
     edges = [
-        build_edge_view(record)
+        build_edge_view(record, nodes_by_id)
         for record in edge_records
-        if record.get('source') in visible_node_ids and record.get('target') in visible_node_ids
+        if record.get('source') in nodes_by_id and record.get('target') in nodes_by_id
     ]
     record_fault_chain_step('graph_record_parse', parse_started, nodes=len(nodes), edges=len(edges))
     record_fault_chain_step('neo4j_fetch', fetch_started, nodes=len(nodes), edges=len(edges))
@@ -1903,7 +1903,9 @@ def build_node_view(record: dict[str, Any]) -> dict[str, Any]:
     return node
 
 
-def build_edge_view(record: dict[str, Any]) -> dict[str, Any]:
+def build_edge_view(
+    record: dict[str, Any], nodes_by_id: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     raw_relation = record['relation']
     relation = normalize_relation_type(raw_relation)
     edge = {
@@ -1913,7 +1915,9 @@ def build_edge_view(record: dict[str, Any]) -> dict[str, Any]:
         'relationType': relation,
         'rawRelationType': raw_relation,
     }
-    edge['relationGroup'] = relation_group_for_edge(edge)
+    edge['relationGroup'] = relation_group_for_edge(edge, nodes_by_id)
+    if raw_relation == '具有' and edge['relationGroup'] == 'fault_link':
+        edge.update(label=raw_relation, relationType='HAS_FAILURE_MODE', strength='critical')
     return edge
 
 
@@ -2305,7 +2309,7 @@ def fetch_local_fault_subgraph(
                 or len(edges_by_key) >= max_edges
             ):
                 continue
-            edges_by_key[key] = build_edge_view(raw_edge)
+            edges_by_key[key] = build_edge_view(raw_edge, nodes_by_id)
             degree[source] += 1
             degree[target] += 1
     graph = {'nodes': list(nodes_by_id.values()), 'edges': list(edges_by_key.values())}
@@ -2478,7 +2482,7 @@ def merge_all_direct_relations(
         neighbor_id = str(record.get('id') or '')
         if neighbor_id and neighbor_id not in nodes_by_id:
             nodes_by_id[neighbor_id] = build_node_view(record)
-        edge = build_edge_view(record)
+        edge = build_edge_view(record, nodes_by_id)
         edges_by_key[(
             str(edge.get('from') or ''),
             str(edge.get('relationType') or edge.get('label') or ''),

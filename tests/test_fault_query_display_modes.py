@@ -3,7 +3,11 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock, patch
 
-from backend.app import build_fault_chain_conclusion, build_query_display_graph, build_top_matches, create_app
+from backend.app import (
+    build_edge_view, build_fault_chain_conclusion, build_query_display_graph, build_top_matches,
+    configured_fault_relation_types, create_app,
+)
+from backend.fault_query_config import DEFAULT_CONFIG, relation_group_for_edge
 
 
 def node(node_id: str, name: str, label: str) -> dict:
@@ -26,6 +30,52 @@ def edge(source: str, relation: str, target: str) -> dict:
 
 
 class FaultQueryDisplayModesTest(unittest.TestCase):
+    def test_system_and_unit_have_faults_in_exact_name_queries(self) -> None:
+        self.assertIn('具有', DEFAULT_CONFIG['relationGroups']['fault_link'])
+        self.assertIn('具有', configured_fault_relation_types())
+        for level, name, fault in [
+            ('系统', '地面测发控系统', '参数测量异常'),
+            ('单机', '箭上动力测控组合', '输入电压偏差'),
+        ]:
+            with self.subTest(level=level), patch('backend.app.select_request_graph'), \
+                    patch('backend.app.get_driver') as driver:
+                session = driver.return_value.session.return_value.__enter__.return_value
+                neighbors = [
+                    {'id': 'fault', 'label': level + '级故障模式', 'props': {'name': fault},
+                     'source': 'owner', 'relation': '具有', 'target': 'fault'},
+                    {'id': 'attr', 'label': '属性', 'props': {'name': '编号'},
+                     'source': 'owner', 'relation': '具有', 'target': 'attr'},
+                ]
+                session.run.side_effect = [
+                    [{'id': 'owner', 'label': level, 'props': {'name': name}}],
+                    MagicMock(**{'data.return_value': neighbors}),
+                ]
+                response = create_app().test_client().post('/api/query', json={'text': name})
+                self.assertEqual(response.status_code, 200)
+                result = response.get_json()['result']
+                self.assertIn(fault, result['conclusion'])
+                self.assertEqual(result['subgraph']['directFaultNodeIds'], ['fault'])
+                link, = result['subgraph']['edges']
+                self.assertEqual((link['from'], link['to']), ('owner', 'fault'))
+                self.assertEqual((link['label'], link['rawRelationType']), ('具有', '具有'))
+                self.assertEqual((link['relationGroup'], link['relationType']), ('fault_link', 'HAS_FAILURE_MODE'))
+
+    def test_have_relation_keeps_attributes_and_compound_names_separate(self) -> None:
+        owner = node('owner', '液氧阀', '单机')
+        attr = node('attr', '编号', '属性')
+        view = build_edge_view({'source': 'owner', 'relation': '具有', 'target': 'attr'},
+                               {'owner': owner, 'attr': attr})
+        self.assertEqual(view['relationType'], 'HAS')
+        self.assertEqual(relation_group_for_edge(view), 'attribute_link')
+        for label in ('有', 'HAS', '具有功能', '具有技术要求'):
+            with self.subTest(label=label):
+                self.assertNotEqual(relation_group_for_edge(edge('owner', label, 'x')), 'fault_link')
+                view = build_edge_view({'source': 'owner', 'relation': label, 'target': 'x'})
+                self.assertNotEqual(view['relationGroup'], 'fault_link')
+        for label in ('具有', '具有故障模式', '存在故障', '故障模式', 'HAS_FAILURE_MODE'):
+            with self.subTest(label=label):
+                self.assertEqual(relation_group_for_edge(edge('owner', label, 'fault')), 'fault_link')
+
     def test_entity_shows_all_direct_faults_without_expanding_chains(self) -> None:
         graph = {
             'nodes': [
